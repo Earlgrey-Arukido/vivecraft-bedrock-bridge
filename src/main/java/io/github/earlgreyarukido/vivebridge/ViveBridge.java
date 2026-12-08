@@ -20,12 +20,20 @@ import org.bukkit.plugin.java.JavaPlugin;
 import org.bukkit.util.EulerAngle;
 import org.bukkit.util.Vector;
 
+import java.io.File;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 
 /**
- * VivecraftBedrockBridge (v0.3.1)
+ * VivecraftBedrockBridge (v0.4.0)
  *
  * Vivecraft (Java VR) プレイヤーのポーズを Vivecraft Spigot Extension (VSE) の
  * メタデータ経由で読み取り、追従する防具立て（マネキン）に反映するプラグイン。
@@ -70,6 +78,8 @@ public class ViveBridge extends JavaPlugin implements Listener {
         }
         Bukkit.getPluginManager().registerEvents(this, this);
         scheduleTickTask();
+        // 前回終了時の残存エントリを消すため、起動時点の (空の) 一覧で拡張側ファイルを初期化する
+        syncExtensionRegistry();
         getLogger().info("VivecraftBedrockBridge v" + getDescription().getVersion() + " が有効になりました。");
     }
 
@@ -95,6 +105,7 @@ public class ViveBridge extends JavaPlugin implements Listener {
             }
         }
         mannequins.clear();
+        syncExtensionRegistry();
     }
 
     @EventHandler
@@ -109,6 +120,46 @@ public class ViveBridge extends JavaPlugin implements Listener {
         ArmorStand stand = mannequins.remove(event.getPlayer().getUniqueId());
         if (stand != null && !stand.isDead()) {
             stand.remove();
+        }
+        if (stand != null) {
+            syncExtensionRegistry();
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Geyser 拡張とのファイル連携 (Stage 2, v0.4.0)
+    // 現在のマネキン (防具立て) のエンティティ UUID 一覧を、拡張がスポーン
+    // イベントごとに読み直す mannequins.txt へ書き出す。一致した防具立ては
+    // 拡張側でカスタムエンティティ定義 (vivecraftbedrockbridge:vr_avatar)
+    // へ差し替えられ、統合版でプレイヤーのスキン姿に描画される。
+    // ------------------------------------------------------------------
+
+    private void syncExtensionRegistry() {
+        try {
+            File pluginsDir = getDataFolder().getParentFile();
+            if (pluginsDir == null) {
+                return;
+            }
+            Path dir = pluginsDir.toPath()
+                    .resolve("Geyser-Spigot").resolve("extensions").resolve("VivecraftBedrockBridge");
+            Files.createDirectories(dir);
+            Path target = dir.resolve("mannequins.txt");
+            List<String> lines = new ArrayList<>();
+            for (ArmorStand stand : mannequins.values()) {
+                if (stand != null) {
+                    lines.add(stand.getUniqueId().toString());
+                }
+            }
+            // 書き込み途中のファイルを拡張が読まないよう、一時ファイルへ書いてから差し替える
+            Path tmp = dir.resolve("mannequins.txt.tmp");
+            Files.write(tmp, lines, StandardCharsets.UTF_8);
+            try {
+                Files.move(tmp, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            } catch (IOException atomicMoveFailed) {
+                Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING);
+            }
+        } catch (Exception e) {
+            getLogger().warning("Geyser 拡張へのマネキン一覧の書き出しに失敗しました: " + e.getMessage());
         }
     }
 
@@ -161,7 +212,7 @@ public class ViveBridge extends JavaPlugin implements Listener {
         boolean debugLog = getConfig().getBoolean("debug-pose-log", false);
         boolean demoMode = getConfig().getBoolean("demo-mode", false);
         // 対象でなくなったプレイヤーのマネキンを片付ける (VR解除時など。しるふぁレビュー指摘, v0.1.1)
-        mannequins.entrySet().removeIf(entry -> {
+        boolean removedAny = mannequins.entrySet().removeIf(entry -> {
             Player owner = Bukkit.getPlayer(entry.getKey());
             if (owner == null) {
                 return false; // 退出時は onQuit で処理
@@ -202,6 +253,10 @@ public class ViveBridge extends JavaPlugin implements Listener {
         // 生成直後は即座に出し分けを適用し、新規マネキンや本人モデルが見える時間をなくす
         if (spawnedAny || (tickCounter % 20 == 0 && !mannequins.isEmpty())) {
             updateVisibility();
+        }
+        // マネキンの増減があったら拡張側の登録ファイルへ反映する (v0.4.0)
+        if (spawnedAny || removedAny) {
+            syncExtensionRegistry();
         }
     }
 
