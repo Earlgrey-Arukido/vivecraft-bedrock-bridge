@@ -18,5 +18,11 @@ show-mannequin-to-java: false
 # true にすると VR プレイヤーのポーズ座標を定期的にコンソールへ出力する (Phase 1 実証用)。
 debug-pose-log: false
 
+# 本人の兜が空の間、マネキンの頭に本人のプレイヤーヘッドを被せるか (v0.5.1)。
+# デフォルト false: 統合版ではプレイヤーヘッドが素のスキンでなくスティーブの頭に
+# 化けてしまうため、兜スロットは空のままにして本人のスキンの頭を見せる。
+# true にすると v0.5.0 までの挙動 (Java 側マネキンでの見た目近似) に戻る。
+mannequin-player-head-fallback: false
+
 # マネキンの名前タグの末尾につける文字。
 mannequin-name-suffix: " (VR)"

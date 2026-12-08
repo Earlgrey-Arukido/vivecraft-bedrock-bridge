@@ -43,7 +43,7 @@ import java.util.Set;
 import java.util.UUID;
 
 /**
- * VivecraftBedrockBridge (v0.5.0)
+ * VivecraftBedrockBridge (v0.5.1)
  *
  * Vivecraft (Java VR) プレイヤーのポーズを Vivecraft Spigot Extension (VSE) の
  * メタデータ経由で読み取り、追従する防具立て（マネキン）に反映するプラグイン。
@@ -335,9 +335,13 @@ public class ViveBridge extends JavaPlugin implements Listener {
         stand.setCustomName(player.getName() + getConfig().getString("mannequin-name-suffix", " (VR)"));
         stand.setCustomNameVisible(true);
         // 頭にプレイヤーヘッドを被せて「その人らしさ」を近似する
+        // (v0.5.1: config mannequin-player-head-fallback が true のときだけ。
+        //  デフォルト false では兜スロットを空のままにし、統合版で素のスキンの頭が描かれる)
         ItemStack head = ownerHeadItem(player);
         mannequinHeadItems.put(player.getUniqueId(), head);
-        stand.getEquipment().setHelmet(head.clone());
+        if (getConfig().getBoolean("mannequin-player-head-fallback", false)) {
+            stand.getEquipment().setHelmet(head.clone());
+        }
         getLogger().info(player.getName() + " のマネキンを生成しました。");
         return stand;
     }
@@ -456,9 +460,11 @@ public class ViveBridge extends JavaPlugin implements Listener {
     // 装備ミラーリング (v0.5.0)
     // 本人の防具・手持ちアイテムをマネキン (防具立て) へコピーする。
     // 毎 tick、内容が変わったときだけ適用する (スナップショット比較)。
-    // 兜が空の間は、従来どおり本人のプレイヤーヘッドを被せて「その人らしさ」を出す。
-    // これは防具立て自体の見た目 (Java 側・未差し替え時) のためのもので、
-    // 統合版カスタムエンティティ側の装備描画 (アタッチャブル) は対象外。
+    // 兜が空の間は、config mannequin-player-head-fallback が true の場合に限り、
+    // 従来どおり本人のプレイヤーヘッドを被せて「その人らしさ」を出す (v0.5.1)。
+    // デフォルト (false) では兜スロットを空のままにする: 統合版ではプレイヤーヘッド
+    // アイテムが素のスキンでなくスティーブの頭として描画されてしまうため
+    // (2026-12-09 本人目視)。Java 側マネキンは通常非表示なので影響は小さい。
     // ------------------------------------------------------------------
 
     private void updateMannequinEquipment(Player player, ArmorStand stand) {
@@ -466,7 +472,9 @@ public class ViveBridge extends JavaPlugin implements Listener {
         ItemStack[] desired = new ItemStack[6];
         desired[0] = inv.getHelmet();
         if (desired[0] == null || desired[0].getType() == Material.AIR) {
-            desired[0] = mannequinHeadItems.computeIfAbsent(player.getUniqueId(), id -> ownerHeadItem(player));
+            desired[0] = getConfig().getBoolean("mannequin-player-head-fallback", false)
+                    ? mannequinHeadItems.computeIfAbsent(player.getUniqueId(), id -> ownerHeadItem(player))
+                    : null;
         }
         desired[1] = inv.getChestplate();
         desired[2] = inv.getLeggings();
@@ -548,13 +556,16 @@ public class ViveBridge extends JavaPlugin implements Listener {
         v[3] = degrees(body.getX());
         v[4] = degrees(body.getY());
         // torso_z のプロパティは存在しない
-        v[5] = degrees(rArm.getX());
-        v[6] = degrees(rArm.getY());
-        v[7] = degrees(rArm.getZ());
+        // 腕は v0.5.1 のねじれ除去変換を通す (下記 armSwingDegrees 参照)
+        float[] rArmDeg = armSwingDegrees(rArm);
+        v[5] = rArmDeg[0];
+        v[6] = rArmDeg[1];
+        v[7] = rArmDeg[2];
         // vb_rfore_* (8..10) は前腕を個別に計算しないため 0
-        v[11] = degrees(lArm.getX());
-        v[12] = degrees(lArm.getY());
-        v[13] = degrees(lArm.getZ());
+        float[] lArmDeg = armSwingDegrees(lArm);
+        v[11] = lArmDeg[0];
+        v[12] = lArmDeg[1];
+        v[13] = lArmDeg[2];
         // vb_lfore_* (14..16) は 0
         v[17] = degrees(rLeg.getX());
         v[18] = degrees(rLeg.getY());
@@ -569,6 +580,75 @@ public class ViveBridge extends JavaPlugin implements Listener {
 
     private float degrees(double radians) {
         return (float) Math.toDegrees(radians);
+    }
+
+    // ------------------------------------------------------------------
+    // 腕のねじれ除去 (v0.5.1)
+    // プラグインの腕ポーズは directionToArmPose が作る (rx, 0, rz) で、
+    // Java (ModelPart.translateAndRotate の Quaternionf.rotationZYX) と
+    // 統合版 (アニメーション回転) はどちらも「X→Y→Z の順に適用
+    // (行列 Rz・Ry・Rx)」という同じ合成順序のため、同じ角度を送れば
+    // 3次元姿勢そのものは一致する。ところがこの (rx, 0, rz) 表現は、
+    // 腕の長軸まわりのねじれ (twist) を含んでおり、腕を斜めに上げると
+    // 手元のアイテムだけが不自然にひねれて見えた (2026-12-09 本人指摘)。
+    // そこで送信前に swing-twist 分解を行い、腕の向き (静止方向 (0,-1,0) を
+    // 現在の腕方向へ最短弧で回す swing 成分) だけを残し、twist 成分を
+    // 取り除いた Euler 角 (X, Y, Z / 度) を返す。腕の向きは完全に保存され、
+    // 手元はニュートラルなロールになる。防具立て自体のポーズ (Java 側) は
+    // 変更せず、Geyser へ送る値だけを変換する。
+    // ------------------------------------------------------------------
+
+    private float[] armSwingDegrees(EulerAngle arm) {
+        double x = arm.getX();
+        double y = arm.getY();
+        double z = arm.getZ();
+        double cx = Math.cos(x), sx = Math.sin(x);
+        double cy = Math.cos(y), sy = Math.sin(y);
+        double cz = Math.cos(z), sz = Math.sin(z);
+        // R = Rz * Ry * Rx の第2列から、腕の静止方向 (0,-1,0) の行き先 d = -R*(0,1,0) を得る
+        double m01 = cz * sy * sx - sz * cx;
+        double m11 = sz * sy * sx + cz * cx;
+        double m21 = cy * sx;
+        double dx = -m01;
+        double dy = -m11;
+        double dz = -m21;
+        // swing: (0,-1,0) から d への最短弧クォータニオン (axis = a x d, w = 1 + a.d)
+        double qx = -dz;
+        double qy = 0.0;
+        double qz = dx;
+        double qw = 1.0 - dy;
+        double norm = Math.sqrt(qx * qx + qy * qy + qz * qz + qw * qw);
+        double[] euler;
+        if (norm < 1.0e-9) {
+            // d が静止方向と真逆 (腕を真上): X 軸まわり 180 度とする
+            euler = new double[]{Math.PI, 0.0, 0.0};
+        } else {
+            qx /= norm;
+            qy /= norm;
+            qz /= norm;
+            qw /= norm;
+            // クォータニオン -> 回転行列 S
+            double s20 = 2.0 * (qx * qz - qy * qw);
+            double s21 = 2.0 * (qy * qz + qx * qw);
+            double s22 = 1.0 - 2.0 * (qx * qx + qy * qy);
+            double s10 = 2.0 * (qx * qy + qz * qw);
+            double s00 = 1.0 - 2.0 * (qy * qy + qz * qz);
+            double s12 = 2.0 * (qy * qz - qx * qw);
+            double s11 = 1.0 - 2.0 * (qx * qx + qz * qz);
+            // S を Rz * Ry * Rx 形式の Euler 角へ分解する
+            double ey = Math.asin(Math.max(-1.0, Math.min(1.0, -s20)));
+            double ex;
+            double ez;
+            if (Math.abs(Math.cos(ey)) > 1.0e-6) {
+                ex = Math.atan2(s21, s22);
+                ez = Math.atan2(s10, s00);
+            } else {
+                ez = 0.0;
+                ex = Math.atan2(-s12, s11);
+            }
+            euler = new double[]{ex, ey, ez};
+        }
+        return new float[]{degrees(euler[0]), degrees(euler[1]), degrees(euler[2])};
     }
 
     private void pushPoseToGeyser(ArmorStand stand) {
@@ -819,7 +899,8 @@ public class ViveBridge extends JavaPlugin implements Listener {
                 }
                 sender.sendMessage("[ViveBridge] VRプレイヤー " + vrCount + " 人 / マネキン " + mannequins.size() + " 体"
                     + " / デモモード: " + (getConfig().getBoolean("demo-mode", false) ? "ON" : "OFF")
-                    + " / Java向けマネキン表示: " + (getConfig().getBoolean("show-mannequin-to-java", false) ? "ON" : "OFF"));
+                    + " / Java向けマネキン表示: " + (getConfig().getBoolean("show-mannequin-to-java", false) ? "ON" : "OFF")
+                    + " / ヘッドフォールバック: " + (getConfig().getBoolean("mannequin-player-head-fallback", false) ? "ON" : "OFF"));
                 return true;
         }
     }

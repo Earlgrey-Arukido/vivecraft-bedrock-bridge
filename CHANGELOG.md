@@ -2,6 +2,28 @@
 
 バージョンごとの変更点を記録します。
 
+## v0.5.1 + パック [0,1,4] (2026-12-09) — 頭フォールバックのゲート化、腕のねじれ除去、防具アタッチャブルの有効化
+
+パック [0,1,3] の実地検証（本人の目視）で判明した3件への対処。手持ちアイテムは描画 OK、防具は一式着ても何も描画されず、兜が空だと頭がスティーブ化し、腕を上げると手元のアイテムだけがひねれる、という結果だった。
+
+### プラグイン v0.5.1
+
+- 追加: config `mannequin-player-head-fallback`（デフォルト false）。false の間、本人の兜が空ならマネキンの兜スロットは空のままになる。v0.5.0 までは兜が空の間は本人のプレイヤーヘッドを被せていたが、統合版ではそのプレイヤーヘッドが素のスキンではなくスティーブの頭として描画される（本人目視で確認）ため、デフォルトで無効化した。true にすると従来挙動に戻る（Java 側マネキンは通常非表示のため、実質統合版向けの修正）。マネキン生成時の初期兜にも同じゲートを適用。`/vivebridge status` の表示にフォールバック状態を追加
+- 修正: 腕ポーズのねじれ（twist）除去。調査の結果、Java の ModelPart（`translateAndRotate` は JOML の `Quaternionf.rotationZYX` を使用し、頂点には X→Y→Z の順で適用される）と統合版のアニメーション回転（公式ドキュメントに "euler X-then-Y-then-Z format" と明記）は**同じ合成順序（行列 Rz・Ry・Rx）**であり、順序の不一致は存在しなかった。つまりねじれはプラグイン自身の腕ポーズ表現（`directionToArmPose` が作る (rx, 0, rz)）に内在する、腕の長軸まわりの twist 成分だった。そこで Geyser へ送る前に swing-twist 分解を行い、腕の向きを保ったまま twist だけを取り除いた角度（最短弧 swing のみ）を送るよう変更した。腕の向きは完全に保存される（ランダムな腕ポーズ 2,000 件で数値検証し、方向と行列の誤差は 1e-15 オーダー）。変換は両腕のみで、防具立て自体のポーズ（Java 側表示）と頭・脚は変更していない
+
+### パック [0,1,4]（防具が描画されない問題への仮説検証）
+
+- 原因仮説（根拠あり）: クライアントエンティティ定義に `enable_attachables` が無いことが防具だけ描画されない原因。Microsoft Learn のクライアントエンティティ公式ドキュメントには「enable_attachables: This determines if the entity can equip attachables when this is set to true. This allows the entity to render armor and weapons.」とあり、Bedrock Wiki（entities/entity-intro-rp）も「enable_attachables determines whether or not attachables can be attached to the entity」と説明する。Mojang 公式サンプル（bedrock-samples）の player / zombie / armor_stand の定義はいずれも description に `"enable_attachables": true` を持ち、当方の2定義には無かった。手持ちアイテムはロケータ経由の別機構で描画されるため、この設定が無くても表示されていたことと観察結果（手持ち OK・防具 NG）が一致する。なお [0,1,3] の記録にあった「着用者定義にアタッチャブル関連の指定は要らない」という前提は誤りだった（ゾンビ等の定義にも enable_attachables は含まれている）ため、本エントリで訂正する
+- 変更: 両クライアントエンティティ定義（共有定義と RK3 別定義）の description に `"enable_attachables": true` を追加
+- 変更: ジオメトリに空の `hat` 骨（head の子、pivot [0, 24, 0]）を追加。バニラ防具ジオメトリ（geometry.humanoid.armor.*）は head / hat / body / rightArm / leftArm / rightLeg / leftLeg の骨へ結合し、当方の骨格には hat だけが無かった。兜のオーバーレイ層が結合先を欠く問題への対処で、上記の主仮説と両立する
+- manifest を [0,1,4] へ更新（header / modules の両方）
+- 状態: 防具描画は**仮説の実地検証待ち**（本人が統合版へ再接続し、防具一式を着て確認する）。頭フォールバックと腕のねじれも同じ接続で目視確認する
+
+### デプロイ (2026-12-09, alternapc 本番サーバー / Paper 26.3 + Geyser 2.12.1-b1325)
+
+- プラグイン v0.5.1（jar 16,332 bytes）とパック [0,1,4]（5,235 bytes、SHA256 37434d75c1a8fd12e780cbc5382d21665acc1dd9f251ccd70f18117fd62c843b）を配置し、再起動1回で反映。バックアップ: `F:\mc-server\backups\VivecraftBedrockBridge.jar.bak-0.5.0` / `VivecraftBedrockBridge.mcpack.bak-0.1.3`
+- 起動ログで v0.5.1 のクリーンな有効化、拡張の定義・29プロパティ登録の維持、エラーなしを確認。本番 config へ `mannequin-player-head-fallback: false` を追記し、`/vivebridge status` でも OFF を確認済み
+
 ## パック [0,1,3] (2026-12-09) — 装備・手持ち描画の土台（プラグインのバージョン変更なし）
 
 Stage 2 の装備描画（統合版カスタムエンティティに防具と手持ちを表示する）に向けた、リソースパック側の対応。前提として、v0.5.0 のポーズ追従（腕・頭）は本人が目視確認済み。
