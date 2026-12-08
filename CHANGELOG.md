@@ -2,6 +2,18 @@
 
 バージョンごとの変更点を記録します。
 
+## v0.5.0 (2026-12-09)
+
+Stage 2 のポーズ連動（プロパティ駆動）と装備ミラーリングを実装。
+
+- 追加: Geyser ポーズ連携。プラグインが毎 tick、防具立てに確定したポーズ角度（頭・胴・両腕・両脚、Bukkit の EulerAngle を度数化）を、Geyser 拡張が登録した 29 個の float エンティティプロパティ（`vivecraftbedrockbridge:vb_*`）へ送信するようにした。送信経路はプラグインから Geyser API を直接使う方式（CHANNEL 1）: `GeyserApi.onlineConnections()` → 接続ごとに `entities().byUuid(マネキンの UUID)` で差し替え済みエンティティを引き、`entity.definition().properties()`（公開 API）から識別子で照合してプロパティハンドルを解決・キャッシュし、`updatePropertiesBatched(..., false)` で一括送信する。GeyserApi 自体にはプロパティ参照 API がないため、この定義経由の取得が公開 API での唯一の経路（Geyser-Spigot.jar b1325 の API を javap で確認して確定）
+- 追加: リソースパック側のポーズアニメーション。`animations/vr_avatar.animation.json` に `query.property('vivecraftbedrockbridge:vb_*')` で各骨（head / body / armRight / forearmRight / armLeft / forearmLeft / legRight / shinRight / legLeft / shinLeft）を回転させるループアニメーションを追加し、共有定義とプレイヤー別定義の両クライアントエンティティへ `animations` + `scripts.animate` で配線。パックの manifest を [0,1,2] へ更新
+- 部位の対応: プラグインが計算する頭（pitch / 相対 yaw / roll=0）・腕（X / Z、Y=0）・脚（X / Z、Y=0、FBT 時のみ）を同名プロパティへそのまま流す。胴は防具立ての BodyPose（現状は常に 0。体の向き自体はエンティティ回転として別途届く）。前腕（vb_rfore_* / vb_lfore_*）とすね（vb_rshin_* / vb_lshin_*）はプラグインが個別角度を計算しないため 0 を送信（関節表現は Stage 3 の領分）
+- 追加: 装備ミラーリング。本人の防具（兜・胸当て・脚当て・靴）と両手のアイテムをマネキンへコピーする（毎 tick スナップショット比較し、変化時のみ適用）。兜が空の間は従来どおり本人のプレイヤーヘッドを被せる。防具立ての腕表示は v0.1.0 から有効（`setArms(true)`）なため、手持ち表示に追加変更は不要。これは防具立て自体の見た目（Java 側・未差し替え時）のためのもので、統合版カスタムエンティティ側の装備描画（アタッチャブル）は対象外
+- 変更: plugin.yml の softdepend に `Geyser-Spigot` を追加（Geyser API の実行時リンク用）
+- 連携の失敗安全: Geyser 連携まわりはすべて例外を捕捉し、失敗しても tick ループや他機能に影響しない（警告ログは最大 600 tick に1回）
+- 実地検証 (2026-12-09 未明, alternapc 本番サーバー / Paper 26.3 + Geyser 2.12.1-b1325): プラグイン v0.5.0 とパック [0,1,2] をデプロイし、再起動後の起動ログで v0.5.0 のクリーンな有効化、拡張の定義・29 プロパティ登録の維持、エラーなしを確認。ポーズ送信開始ログ（[pose-link]）と統合版での腕・頭の追従の目視確認は、再起動時点で両クライアントがオフラインだったため次回接続時に実施する
+
 ## v0.4.0 (2026-12-08)
 
 Stage 2 のプラグイン⇔Geyser 拡張の連携（ファイルブリッジ）を実装。

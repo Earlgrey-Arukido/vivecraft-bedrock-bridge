@@ -12,13 +12,21 @@ import org.bukkit.event.EventHandler;
 import org.bukkit.event.Listener;
 import org.bukkit.event.player.PlayerJoinEvent;
 import org.bukkit.event.player.PlayerQuitEvent;
+import org.bukkit.inventory.EntityEquipment;
 import org.bukkit.inventory.ItemStack;
+import org.bukkit.inventory.PlayerInventory;
 import org.bukkit.inventory.meta.SkullMeta;
 import org.bukkit.metadata.MetadataValue;
 import org.bukkit.plugin.Plugin;
 import org.bukkit.plugin.java.JavaPlugin;
 import org.bukkit.util.EulerAngle;
 import org.bukkit.util.Vector;
+
+import org.geysermc.geyser.api.GeyserApi;
+import org.geysermc.geyser.api.connection.GeyserConnection;
+import org.geysermc.geyser.api.entity.property.GeyserEntityProperty;
+import org.geysermc.geyser.api.entity.property.type.GeyserFloatEntityProperty;
+import org.geysermc.geyser.api.entity.type.GeyserEntity;
 
 import java.io.File;
 import java.io.IOException;
@@ -28,22 +36,28 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 
 /**
- * VivecraftBedrockBridge (v0.4.0)
+ * VivecraftBedrockBridge (v0.5.0)
  *
  * Vivecraft (Java VR) プレイヤーのポーズを Vivecraft Spigot Extension (VSE) の
  * メタデータ経由で読み取り、追従する防具立て（マネキン）に反映するプラグイン。
  *
- * 目的: Geyser + GeyserIntegratedPack の「防具立てカスタムポーズ」対応を使い、
- * 統合版 (Bedrock) プレイヤーにも VR の動きが見えるようにすること。
+ * 目的: Geyser 経由で統合版 (Bedrock) プレイヤーにも VR の動きが見えるようにすること。
+ * 統合版側では Geyser 拡張がマネキンをカスタムエンティティ
+ * (vivecraftbedrockbridge:vr_avatar) へ差し替え、プラグインが Geyser API 経由で
+ * エンティティプロパティ (vb_*) へ毎 tick ポーズ角度を送り、リソースパックの
+ * アニメーションが骨回転として描画する (v0.5.0)。
  * 詳細は docs/PROJECT.md を参照。
  *
  * Phase 1: VSE メタデータからポーズが取得できることの実証 (debug ログ)
- * Phase 2: マネキンの追従と頭・腕・脚ポーズの反映 (本バージョンで初版実装)
+ * Phase 2: マネキンの追従と頭・腕・脚ポーズの反映
+ * Stage 2: 拡張による定義差し替え (v0.4.0) とプロパティ駆動ポーズ (v0.5.0)
  *
  * VSE メタデータ仕様 (VSE ソース org.vivecraft.util.MetadataHelper より):
  *   部位キー: head / righthand / lefthand / waist / rightfoot / leftfoot /
@@ -66,6 +80,34 @@ public class ViveBridge extends JavaPlugin implements Listener {
     private java.lang.reflect.Method floodgateIsPlayerMethod = null;
     private Object floodgateApiHolder = null;
     private long lastFloodgateAttemptTick = -1000L;
+
+    // 装備ミラーリング用: オーナー UUID -> 最後にマネキンへ適用した装備スナップショット
+    // [helmet, chestplate, leggings, boots, mainHand, offHand]
+    private final Map<UUID, ItemStack[]> lastMirroredEquipment = new HashMap<>();
+    // オーナー UUID -> 兜が空のときに使う本人のプレイヤーヘッド (生成時にキャッシュ)
+    private final Map<UUID, ItemStack> mannequinHeadItems = new HashMap<>();
+
+    // Geyser ポーズ連携 (v0.5.0): 拡張が登録した float プロパティのハンドル。
+    // 差し替え済みエンティティの definition().properties() から実行時に解決する
+    // (GeyserApi 自体にはプロパティ参照 API がないため、この経路が公開 API での唯一の取得方法)。
+    private GeyserFloatEntityProperty[] geyserPoseHandles = null;
+    private final Set<UUID> geyserPoseActiveStands = new HashSet<>();
+    private long lastGeyserLinkWarnTick = -10000L;
+
+    /** 拡張の PROPERTY_NAMES と同順のプロパティ名 (29個)。 */
+    private static final String[] POSE_PROPERTY_NAMES = {
+            "vb_head_x", "vb_head_y", "vb_head_z",
+            "vb_torso_x", "vb_torso_y",
+            "vb_rarm_x", "vb_rarm_y", "vb_rarm_z",
+            "vb_rfore_x", "vb_rfore_y", "vb_rfore_z",
+            "vb_larm_x", "vb_larm_y", "vb_larm_z",
+            "vb_lfore_x", "vb_lfore_y", "vb_lfore_z",
+            "vb_rleg_x", "vb_rleg_y", "vb_rleg_z",
+            "vb_rshin_x", "vb_rshin_y", "vb_rshin_z",
+            "vb_lleg_x", "vb_lleg_y", "vb_lleg_z",
+            "vb_lshin_x", "vb_lshin_y", "vb_lshin_z"
+    };
+    private static final String POSE_PROPERTY_NAMESPACE = "vivecraftbedrockbridge";
 
     @Override
     public void onEnable() {
@@ -105,6 +147,9 @@ public class ViveBridge extends JavaPlugin implements Listener {
             }
         }
         mannequins.clear();
+        lastMirroredEquipment.clear();
+        mannequinHeadItems.clear();
+        geyserPoseActiveStands.clear();
         syncExtensionRegistry();
     }
 
@@ -116,8 +161,14 @@ public class ViveBridge extends JavaPlugin implements Listener {
 
     @EventHandler
     public void onQuit(PlayerQuitEvent event) {
-        bodyYawLag.remove(event.getPlayer().getUniqueId());
-        ArmorStand stand = mannequins.remove(event.getPlayer().getUniqueId());
+        UUID ownerId = event.getPlayer().getUniqueId();
+        bodyYawLag.remove(ownerId);
+        lastMirroredEquipment.remove(ownerId);
+        mannequinHeadItems.remove(ownerId);
+        ArmorStand stand = mannequins.remove(ownerId);
+        if (stand != null) {
+            geyserPoseActiveStands.remove(stand.getUniqueId());
+        }
         if (stand != null && !stand.isDead()) {
             stand.remove();
         }
@@ -222,7 +273,12 @@ public class ViveBridge extends JavaPlugin implements Listener {
             }
             restoreVisibility(owner);
             bodyYawLag.remove(entry.getKey());
+            lastMirroredEquipment.remove(entry.getKey());
+            mannequinHeadItems.remove(entry.getKey());
             ArmorStand stand = entry.getValue();
+            if (stand != null) {
+                geyserPoseActiveStands.remove(stand.getUniqueId());
+            }
             if (stand != null && !stand.isDead()) {
                 stand.remove();
             }
@@ -249,6 +305,9 @@ public class ViveBridge extends JavaPlugin implements Listener {
             } else {
                 updateDemoMannequin(player, stand);
             }
+            // 本人の装備・手持ちをマネキンへ反映し、確定したポーズを Geyser 側へ送る (v0.5.0)
+            updateMannequinEquipment(player, stand);
+            pushPoseToGeyser(stand);
         }
         // 生成直後は即座に出し分けを適用し、新規マネキンや本人モデルが見える時間をなくす
         if (spawnedAny || (tickCounter % 20 == 0 && !mannequins.isEmpty())) {
@@ -276,15 +335,22 @@ public class ViveBridge extends JavaPlugin implements Listener {
         stand.setCustomName(player.getName() + getConfig().getString("mannequin-name-suffix", " (VR)"));
         stand.setCustomNameVisible(true);
         // 頭にプレイヤーヘッドを被せて「その人らしさ」を近似する
+        ItemStack head = ownerHeadItem(player);
+        mannequinHeadItems.put(player.getUniqueId(), head);
+        stand.getEquipment().setHelmet(head.clone());
+        getLogger().info(player.getName() + " のマネキンを生成しました。");
+        return stand;
+    }
+
+    /** 本人のプレイヤーヘッド (スキン付き) を作る。装備ミラーリングの兜フォールバックにも使う。 */
+    private ItemStack ownerHeadItem(Player player) {
         ItemStack head = new ItemStack(Material.PLAYER_HEAD);
         if (head.getItemMeta() instanceof SkullMeta) {
             SkullMeta meta = (SkullMeta) head.getItemMeta();
             meta.setOwningPlayer(player);
             head.setItemMeta(meta);
         }
-        stand.getEquipment().setHelmet(head);
-        getLogger().info(player.getName() + " のマネキンを生成しました。");
-        return stand;
+        return head;
     }
 
     private void updateMannequin(Player player, ArmorStand stand) {
@@ -384,6 +450,216 @@ public class ViveBridge extends JavaPlugin implements Listener {
         // 脚: 交互に小さく前後 (その場で足踏み風)
         stand.setRightLegPose(new EulerAngle(Math.sin(t * 0.5) * 0.35, 0, 0));
         stand.setLeftLegPose(new EulerAngle(-Math.sin(t * 0.5) * 0.35, 0, 0));
+    }
+
+    // ------------------------------------------------------------------
+    // 装備ミラーリング (v0.5.0)
+    // 本人の防具・手持ちアイテムをマネキン (防具立て) へコピーする。
+    // 毎 tick、内容が変わったときだけ適用する (スナップショット比較)。
+    // 兜が空の間は、従来どおり本人のプレイヤーヘッドを被せて「その人らしさ」を出す。
+    // これは防具立て自体の見た目 (Java 側・未差し替え時) のためのもので、
+    // 統合版カスタムエンティティ側の装備描画 (アタッチャブル) は対象外。
+    // ------------------------------------------------------------------
+
+    private void updateMannequinEquipment(Player player, ArmorStand stand) {
+        PlayerInventory inv = player.getInventory();
+        ItemStack[] desired = new ItemStack[6];
+        desired[0] = inv.getHelmet();
+        if (desired[0] == null || desired[0].getType() == Material.AIR) {
+            desired[0] = mannequinHeadItems.computeIfAbsent(player.getUniqueId(), id -> ownerHeadItem(player));
+        }
+        desired[1] = inv.getChestplate();
+        desired[2] = inv.getLeggings();
+        desired[3] = inv.getBoots();
+        desired[4] = inv.getItemInMainHand();
+        desired[5] = inv.getItemInOffHand();
+
+        ItemStack[] last = lastMirroredEquipment.get(player.getUniqueId());
+        if (last != null && last.length == desired.length) {
+            boolean same = true;
+            for (int i = 0; i < desired.length; i++) {
+                if (!itemStackEquals(last[i], desired[i])) {
+                    same = false;
+                    break;
+                }
+            }
+            if (same) {
+                return;
+            }
+        }
+        EntityEquipment eq = stand.getEquipment();
+        if (eq == null) {
+            return;
+        }
+        eq.setHelmet(cloneOrNull(desired[0]));
+        eq.setChestplate(cloneOrNull(desired[1]));
+        eq.setLeggings(cloneOrNull(desired[2]));
+        eq.setBoots(cloneOrNull(desired[3]));
+        eq.setItemInMainHand(cloneOrNull(desired[4]));
+        eq.setItemInOffHand(cloneOrNull(desired[5]));
+        ItemStack[] snapshot = new ItemStack[desired.length];
+        for (int i = 0; i < desired.length; i++) {
+            snapshot[i] = cloneOrNull(desired[i]);
+        }
+        lastMirroredEquipment.put(player.getUniqueId(), snapshot);
+    }
+
+    private boolean itemStackEquals(ItemStack a, ItemStack b) {
+        if (a == null && b == null) {
+            return true;
+        }
+        if (a == null || b == null) {
+            return false;
+        }
+        return a.equals(b);
+    }
+
+    private ItemStack cloneOrNull(ItemStack item) {
+        return item == null ? null : item.clone();
+    }
+
+    // ------------------------------------------------------------------
+    // Geyser ポーズ連携 (v0.5.0, CHANNEL 1: プラグインから直接送信)
+    // 拡張が差し替えたカスタムエンティティへ、防具立てに確定したポーズ角度を
+    // エンティティプロパティ (vb_*) として毎 tick 送る。統合版側ではリソース
+    // パックのアニメーションが query.property で骨回転に変換する。
+    //
+    // ハンドルの取得経路: GeyserApi にはプロパティ参照 API がないため、
+    // 差し替え済みエンティティの definition().properties() (公開 API) から
+    // 識別子で照合して取得し、キャッシュする。
+    // プラグインが計算しない部位 (前腕・すね) は 0 を送る。胴は防具立ての
+    // BodyPose をそのまま使う (現状は常に 0 で、体の向きはエンティティ自体の
+    // 回転として別途届く)。
+    // 連携の失敗は tick ループを止めない (警告は最大 600 tick に1回)。
+    // ------------------------------------------------------------------
+
+    /** 防具立ての現在ポーズを POSE_PROPERTY_NAMES と同順の度数配列にする。 */
+    private float[] currentPoseDegrees(ArmorStand stand) {
+        float[] v = new float[POSE_PROPERTY_NAMES.length];
+        EulerAngle head = stand.getHeadPose();
+        EulerAngle body = stand.getBodyPose();
+        EulerAngle rArm = stand.getRightArmPose();
+        EulerAngle lArm = stand.getLeftArmPose();
+        EulerAngle rLeg = stand.getRightLegPose();
+        EulerAngle lLeg = stand.getLeftLegPose();
+        v[0] = degrees(head.getX());
+        v[1] = degrees(head.getY());
+        v[2] = degrees(head.getZ());
+        v[3] = degrees(body.getX());
+        v[4] = degrees(body.getY());
+        // torso_z のプロパティは存在しない
+        v[5] = degrees(rArm.getX());
+        v[6] = degrees(rArm.getY());
+        v[7] = degrees(rArm.getZ());
+        // vb_rfore_* (8..10) は前腕を個別に計算しないため 0
+        v[11] = degrees(lArm.getX());
+        v[12] = degrees(lArm.getY());
+        v[13] = degrees(lArm.getZ());
+        // vb_lfore_* (14..16) は 0
+        v[17] = degrees(rLeg.getX());
+        v[18] = degrees(rLeg.getY());
+        v[19] = degrees(rLeg.getZ());
+        // vb_rshin_* (20..22) は 0
+        v[23] = degrees(lLeg.getX());
+        v[24] = degrees(lLeg.getY());
+        v[25] = degrees(lLeg.getZ());
+        // vb_lshin_* (26..28) は 0
+        return v;
+    }
+
+    private float degrees(double radians) {
+        return (float) Math.toDegrees(radians);
+    }
+
+    private void pushPoseToGeyser(ArmorStand stand) {
+        if (Bukkit.getPluginManager().getPlugin("Geyser-Spigot") == null) {
+            return;
+        }
+        Throwable failure = null;
+        try {
+            GeyserApi api = GeyserApi.api();
+            if (api == null) {
+                return;
+            }
+            float[] values = null;
+            for (GeyserConnection connection : api.onlineConnections()) {
+                try {
+                    GeyserEntity entity = connection.entities().byUuid(stand.getUniqueId());
+                    if (entity == null) {
+                        continue;
+                    }
+                    if (geyserPoseHandles == null) {
+                        resolveGeyserPoseHandles(entity);
+                        if (geyserPoseHandles == null) {
+                            continue;
+                        }
+                    }
+                    if (values == null) {
+                        values = currentPoseDegrees(stand);
+                    }
+                    final float[] vals = values;
+                    final GeyserFloatEntityProperty[] handles = geyserPoseHandles;
+                    entity.updatePropertiesBatched(updater -> {
+                        for (int i = 0; i < handles.length; i++) {
+                            if (handles[i] != null) {
+                                updater.update(handles[i], vals[i]);
+                            }
+                        }
+                    }, false);
+                    if (geyserPoseActiveStands.add(stand.getUniqueId())) {
+                        getLogger().info("[pose-link] マネキン " + stand.getUniqueId()
+                                + " のポーズ送信を開始しました (Geyser エンティティプロパティ経由)");
+                    }
+                } catch (Throwable t) {
+                    if (failure == null) {
+                        failure = t;
+                    }
+                }
+            }
+        } catch (Throwable t) {
+            failure = t;
+        }
+        if (failure != null && tickCounter - lastGeyserLinkWarnTick >= 600) {
+            lastGeyserLinkWarnTick = tickCounter;
+            getLogger().warning("Geyser ポーズ連携でエラーが発生しました (連携のみ無効化され、他機能は継続します): " + failure);
+        }
+    }
+
+    /** 差し替え済みエンティティの定義から、登録済み float プロパティのハンドルを識別子で解決する。 */
+    private void resolveGeyserPoseHandles(GeyserEntity entity) {
+        try {
+            if (entity.definition() == null || entity.definition().properties() == null) {
+                return;
+            }
+            Map<String, GeyserFloatEntityProperty> byIdentifier = new HashMap<>();
+            for (GeyserEntityProperty<?> property : entity.definition().properties()) {
+                if (property instanceof GeyserFloatEntityProperty) {
+                    GeyserFloatEntityProperty floatProperty = (GeyserFloatEntityProperty) property;
+                    byIdentifier.put(property.identifier().namespace() + ":" + property.identifier().path(), floatProperty);
+                }
+            }
+            GeyserFloatEntityProperty[] resolved = new GeyserFloatEntityProperty[POSE_PROPERTY_NAMES.length];
+            int found = 0;
+            for (int i = 0; i < POSE_PROPERTY_NAMES.length; i++) {
+                resolved[i] = byIdentifier.get(POSE_PROPERTY_NAMESPACE + ":" + POSE_PROPERTY_NAMES[i]);
+                if (resolved[i] != null) {
+                    found++;
+                }
+            }
+            if (found == 0) {
+                return;
+            }
+            geyserPoseHandles = resolved;
+            getLogger().info("[pose-link] Geyser エンティティプロパティのハンドルを解決しました (" + found + "/" + POSE_PROPERTY_NAMES.length + ")");
+            if (found < POSE_PROPERTY_NAMES.length) {
+                getLogger().warning("[pose-link] 一部のプロパティが定義に見つかりませんでした。見つからなかった部位は 0 のままになります");
+            }
+        } catch (Throwable t) {
+            if (tickCounter - lastGeyserLinkWarnTick >= 600) {
+                lastGeyserLinkWarnTick = tickCounter;
+                getLogger().warning("Geyser ポーズ連携のハンドル解決に失敗しました: " + t);
+            }
+        }
     }
 
     // ------------------------------------------------------------------
