@@ -43,7 +43,7 @@ import java.util.Set;
 import java.util.UUID;
 
 /**
- * VivecraftBedrockBridge (v0.6.7)
+ * VivecraftBedrockBridge (v0.7.0)
  *
  * Vivecraft (Java VR) プレイヤーのポーズを Vivecraft Spigot Extension (VSE) の
  * メタデータ経由で読み取り、追従する防具立て（マネキン）に反映するプラグイン。
@@ -58,7 +58,9 @@ import java.util.UUID;
  * Phase 1: VSE メタデータからポーズが取得できることの実証 (debug ログ)
  * Phase 2: マネキンの追従と頭・腕・脚ポーズの反映
  * Stage 2: 拡張による定義差し替え (v0.4.0) とプロパティ駆動ポーズ (v0.5.0)
- * Stage 3: 肘の2ボーン化 (v0.6.0, S3-1)。設計は docs/stage3-design.md
+ * Stage 3: 肘の2ボーン化 (v0.6.0, S3-1)、脚モーション層 (v0.7.0, S3-2:
+ * トラッキングモード検出 + 3点トラッキング向け手続き歩行 + FBT 実データ
+ * パススルー)。設計は docs/stage3-design.md
  *
  * VSE メタデータ仕様 (VSE ソース org.vivecraft.util.MetadataHelper より):
  *   部位キー: head / righthand / lefthand / waist / rightfoot / leftfoot /
@@ -87,6 +89,13 @@ public class ViveBridge extends JavaPlugin implements Listener {
     // (currentPoseDegrees) で参照する
     private final Map<UUID, ArmIkState> armIkRight = new HashMap<>();
     private final Map<UUID, ArmIkState> armIkLeft = new HashMap<>();
+    // Stage 3 (S3-2, v0.7.0): 脚モーション層の状態。legIkRight/Left は
+    // 脚ごとの IK 結果 (大腿の絶対 Euler / 脛の相対 Euler) で、プロパティ
+    // 送信 (currentPoseDegrees) で参照する。legMotion はプレイヤーごとの
+    // トラッキングモード検出・歩行生成・しゃがみ検出の状態
+    private final Map<UUID, LegIkState> legIkRight = new HashMap<>();
+    private final Map<UUID, LegIkState> legIkLeft = new HashMap<>();
+    private final Map<UUID, LegMotionState> legMotion = new HashMap<>();
     // v0.6.3: /vivebridge ikdebug のワンショットキャプチャ用。
     // armed に入っているプレイヤーは次のポーズ更新で詳細記録をログへ出し、
     // ikDebugLast にも残す (コマンド再実行で送信者へ表示する)
@@ -335,6 +344,54 @@ public class ViveBridge extends JavaPlugin implements Listener {
     /** コントローラ +X 軸の df 垂直成分の長さがこれ未満ならツイストは不定として保持する。 */
     private static final double TWIST_MIN_UP_PROJ = 0.15;
 
+    // ------------------------------------------------------------------
+    // Stage 3 (S3-2, v0.7.0): 脚モーション層の定数。
+    // 骨の長さはパックのジオメトリのピボット間距離: 股関節ピボット
+    // y=12px -> 膝ピボット y=6px = 6px = 0.375m (大腿)、膝 -> 足元
+    // y=0 = 0.375m (脛)。股関節ピボットは足元 +0.75m、中心線から
+    // ±2px = ±0.125m。
+    // ------------------------------------------------------------------
+    private static final double LEG_THIGH_LENGTH = 0.375;
+    private static final double LEG_SHIN_LENGTH = 0.375;
+    /** 描画される股関節ピボットの高さ (ジオメトリの脚ピボット y=12px)。 */
+    private static final double LEG_HIP_PIVOT_HEIGHT = 0.75;
+    /** 描画される股関節ピボットの体の中心線からの距離 (ジオメトリ |x| = 2px)。 */
+    private static final double LEG_HIP_PIVOT_OUT = 0.125;
+    /** 膝の最大屈曲角 (解剖学的クランプ)。腕の肘 (160°) より浅く取る:
+     * 深い屈曲はしゃがみ・着席で 120〜140° 程度が実用域。 */
+    private static final double LEG_MAX_FLEX_DEG = 150.0;
+    /** 膝平面の法線を信頼できる最小の屈曲角と、寄せブレンドの開始角 (腕と同値)。 */
+    private static final double LEG_PLANE_MIN_FLEX_DEG = 15.0;
+    private static final double LEG_PLANE_BLEND_START_DEG = 5.0;
+    /** デッドゾーンで法線が未確定のときに使う初期値 (体ローカル)。
+     * 膝の屈曲 (脛が後方へ折れる) のヒンジ軸は +X (体の右) になる
+     * (腕の前方屈曲が -X なのと符号が逆。docs/PROJECT.md の v0.7.0 節)。 */
+    private static final double[] LEG_DEFAULT_NORMAL = {1.0, 0.0, 0.0};
+    /** 膝ポールベクトル (体ローカル)。膝は前方へ逃がす。外側成分は
+     * 脚の左右で符号を反転させる。下方成分は、脚を前へ上げた姿勢で
+     * 膝が股→足の線より下へ来る (着席型の折れ方) ためのもの。 */
+    private static final double LEG_POLE_OUTWARD = 0.08;
+    private static final double LEG_POLE_DOWN = -0.35;
+    private static final double LEG_POLE_FORWARD = 1.0;
+    /** 実膝データの妥当性ゲート: 実膝が作る屈曲がこの角度を超えて
+     * 「前方へ折れる」 (膝の過伸展 = 解剖学的にありえない) 場合は
+     * 実膝を棄却してポール IK へ落とす。 */
+    private static final double LEG_KNEE_GATE_MIN_FLEX_DEG = 10.0;
+
+    // トラッキングモード (v0.7.0 の検出結果)。脚データの実在レベルで決める
+    /** 3点トラッキング (頭+両手のみ): 脚は手続き生成で代用する。 */
+    private static final int TRACK_PROC = 0;
+    /** FBT (脚のみ): 両足の実位置はあるが膝は無い/不完全: 実足 + ポール IK で膝を推定。 */
+    private static final int TRACK_FBT_LEGS = 1;
+    /** FBT (関節あり): 両足 + 両膝の実データが揃っている: 実データをそのまま使う。 */
+    private static final int TRACK_FBT_JOINTS = 2;
+    /** モード昇格に必要な候補の継続 (tick)。設計判断: 安定 0.3 秒で実データへ。 */
+    private static final int TRACK_UPGRADE_TICKS = 6;
+    /** モード降格に必要な候補の継続 (tick)。設計判断: 欠損 0.5 秒で代用へ。 */
+    private static final int TRACK_DOWNGRADE_TICKS = 10;
+    /** モード切替時のクロスフェード長 (tick)。設計判断: 0.2〜0.3 秒。 */
+    private static final int TRACK_FADE_TICKS = 5;
+
     /** Stage 3 (S3-1): 1本の腕の IK 状態。角度は度 (Euler XYZ の並びで格納)。 */
     private static final class ArmIkState {
         float[] upperDeg; // 上腕: 体フレームでの絶対 Euler
@@ -372,6 +429,199 @@ public class ViveBridge extends JavaPlugin implements Listener {
         boolean dbgElbowGated; // v0.6.6: 実肘入力が妥当性ゲートで棄却されたか
         double dbgShellPen;    // v0.6.7: 近接解のシェルに対する重なり (<=0 で侵入なし)
         double dbgShellRealPen; // v0.6.7: 近接解の実ボックスに対する重なり (<=0 で貫通なし)
+    }
+
+    /** Stage 3 (S3-2, v0.7.0): 1本の脚の IK 状態。角度は度。 */
+    private static final class LegIkState {
+        float[] thighDeg; // 大腿: 体フレームでの絶対 Euler
+        float[] shinDeg;  // 脛: 大腿からの相対 Euler
+        // フレーム連続化用 (腕の solveFrameX と同じ平行輸送方式)
+        double[] frameX;
+        double[] prevDu;
+        // 最終解 (体ローカル、股関節ピボット原点)。クロスフェードと ikdebug 用
+        double[] outDu;   // 解いた大腿方向
+        double[] outDf;   // 解いた脛方向
+        double[] dbgFoot; // 入力の足ターゲット
+        double[] dbgKnee; // 解いた膝位置
+        double dbgFlex;   // 膝の屈曲角 (度)
+        int dbgSource;    // 足ターゲットの由来: TRACK_* と同じ値
+        boolean dbgKneeGated; // 実膝が妥当性ゲートで棄却されたか
+    }
+
+    /** v0.7.0: プレイヤーごとの脚モーション状態 (検出・歩行・しゃがみ)。 */
+    private static final class LegMotionState {
+        // --- トラッキングモード検出 (ヒステリシス + クロスフェード) ---
+        int mode = TRACK_PROC;      // 現在の実効モード
+        int candMode = TRACK_PROC;  // 候補モード
+        int candTicks = 0;          // 候補が連続している経過 tick
+        int fadeTicks = TRACK_FADE_TICKS; // 切替後の経過 tick (fade 完了で FADE_TICKS)
+        int prevMode = TRACK_PROC;  // 切替前のモード (クロスフェードの始点側)
+        int rawLevel = TRACK_PROC;  // 直近の更新で観測した生データレベル
+        String fbtModeLabel;        // VSE の FBTMode 名 (反射取得。取れなければ null)
+        // クロスフェード用: 前回出力した脚ごとの (du, df)
+        double[] prevDuR, prevDfR, prevDuL, prevDfL;
+        // --- 歩行生成 ---
+        final Gait gait = new Gait();
+        double[] prevPlayerPos;     // 前回更新時のプレイヤー位置 (x, y, z)
+        int prevTick = -1;          // 前回更新時の tickCounter
+        // --- しゃがみ (スタンド下降) ---
+        double eyeBaseline;         // 足元から測った目の高さの基準 (最大値の緩やかな忘却つき)
+        boolean baselineInit;
+        double crouchDrop;          // 現在適用中のスタンド下降量 (m、平滑化済み)
+        double crouchAmt;           // しゃがみ度 0..1 (歩行生成の入力用)
+        // クロスフェード計算用の使い回し (由来ごとの解を一時的に解く)
+        final LegIkState scratchR = new LegIkState();
+        final LegIkState scratchL = new LegIkState();
+    }
+
+    // ------------------------------------------------------------------
+    // v0.7.0: 手続き歩行ジェネレータ (3点トラッキング向け)。
+    // Bukkit 非依存の純粋な状態機械として実装し、ハーネスから直接
+    // 駆動できるようにしてある。入力は体ローカル水平速度・この更新で
+    // 移動した水平距離・各種状態フラグ・股関節高さ。出力は股関節中心
+    // フレーム (x=右, y=上, z=前、原点は体の中心線上の股関節高さ)
+    // での左右の足ターゲット。
+    //
+    // 歩行の位相は「移動距離」で進める (docs/stage3-design.md の決定:
+    // 位相は移動距離で進め、振幅は速度でスケール)。振幅 (足の前後幅)
+    // は歩幅から a = strideLen / (2π) と決める: 正弦波近似で接地期の
+    // 足裏速度が体の前進速度と一致し、足滑りが最小になる条件。
+    // 状態遷移 (歩行/空中/遊泳/騎乗/飛行) は各レジームのターゲットを
+    // 平滑化したブレンド係数で重ね、位相はリセットしないため、
+    // 遷移で足が跳ぶことはない。
+    // ------------------------------------------------------------------
+    private static final class Gait {
+        double phase;      // 歩行位相 (rad)。右脚が位相 0、左脚は π ずらす
+        double speedSm;    // 平滑化した水平速度 (m/s)
+        double ampSm;      // 歩行振幅のエンベロープ 0..1
+        double airSm;      // 空中レジームのブレンド 0..1
+        double swimSm;     // 遊泳レジームのブレンド 0..1
+        double rideSm;     // 騎乗レジームのブレンド 0..1
+        double flySm;      // 飛行/滑空レジームのブレンド 0..1
+        double idleTime;   // 静止継続時間 (秒)。重心移動の位相に使う
+        double dirX = 0.0, dirZ = 1.0; // 平滑化した移動方向 (体ローカル水平、未正規化)
+        double lastDirX = 0.0, lastDirZ = 1.0; // 最後に確定した単位移動方向
+        double swimPhase;  // 遊泳キックの位相 (rad)。時間で進める
+
+        /** 指数平滑の1ステップ (dt 依存、更新周期に依存しない形)。 */
+        private static double approach(double cur, double target, double dt, double tau) {
+            if (dt <= 0.0) {
+                return cur;
+            }
+            double k = 1.0 - Math.exp(-dt / tau);
+            return cur + (target - cur) * k;
+        }
+
+        private static double[] lerp3(double[] a, double[] b, double t) {
+            return new double[]{
+                    a[0] + (b[0] - a[0]) * t,
+                    a[1] + (b[1] - a[1]) * t,
+                    a[2] + (b[2] - a[2]) * t};
+        }
+
+        /**
+         * 1更新分の足ターゲットを返す。戻り値は {右足, 左足} で、
+         * 各要素は股関節中心フレームの (x, y, z)。y は股関節ピボット
+         * からの相対値 (接地 = -hipHeight)。
+         */
+        double[][] update(double dtSec, double velX, double velZ, double distStep,
+                          boolean onGround, boolean inWater, boolean swimming,
+                          boolean crouching, double crouchAmt,
+                          boolean flying, boolean gliding, boolean riding,
+                          double hipHeight) {
+            double dt = Math.max(0.001, Math.min(0.25, dtSec));
+            double speed = Math.hypot(velX, velZ);
+            speedSm = approach(speedSm, speed, dt, 0.12);
+            // 移動方向 (速度がほぼ 0 の間は前回を保持し、反転で足が跳ばないようにする)。
+            // 注意: lerp 後に再正規化すると、180度反転時にベクトルが原点を
+            // 越えられず元の向きへ吸着してしまう (v0.7.0 ハーネスで検出)。
+            // 生の lerp 値を保持し、単位方向は使用側で「十分な大きさが
+            // ある時だけ」更新する (lastDirX/Z)。
+            if (speed > 0.25) {
+                double inv = 1.0 / speed;
+                double k = 1.0 - Math.exp(-dt / 0.15);
+                dirX += (velX * inv - dirX) * k;
+                dirZ += (velZ * inv - dirZ) * k;
+                double dl = Math.hypot(dirX, dirZ);
+                if (dl > 0.05) {
+                    lastDirX = dirX / dl;
+                    lastDirZ = dirZ / dl;
+                }
+            }
+            boolean wading = inWater && onGround && !swimming;
+            boolean gaitActive = onGround && !riding && !flying && !gliding;
+            // --- 歩行位相と振幅 ---
+            double strideLen = clamp(0.45 + 0.30 * speedSm, 0.6, 2.3);
+            if (gaitActive && distStep < 2.0) {
+                // テレポート級の移動 (1更新で 2m 超) では位相を進めない (設計判断)
+                phase += 2.0 * Math.PI * distStep / strideLen;
+            }
+            double ampTarget = 0.0;
+            if (gaitActive) {
+                ampTarget = speedSm < 0.15 ? 0.0 : clamp(speedSm / 1.2, 0.0, 1.0);
+                if (wading) {
+                    ampTarget *= 0.6;
+                }
+                if (crouching) {
+                    ampTarget *= 1.0 - 0.5 * clamp(crouchAmt, 0.0, 1.0);
+                }
+            }
+            ampSm = approach(ampSm, ampTarget, dt, ampTarget > ampSm ? 0.18 : 0.30);
+            // --- レジームブレンド ---
+            airSm = approach(airSm, (!onGround && !inWater && !swimming && !riding
+                    && !flying && !gliding) ? 1.0 : 0.0, dt, 0.12);
+            swimSm = approach(swimSm, swimming ? 1.0 : 0.0, dt, 0.25);
+            rideSm = approach(rideSm, riding ? 1.0 : 0.0, dt, 0.20);
+            flySm = approach(flySm, (flying || gliding) && !riding ? 1.0 : 0.0, dt, 0.20);
+            if (ampSm > 0.02) {
+                idleTime = 0.0;
+            } else {
+                idleTime += dt;
+            }
+            if (swimming) {
+                swimPhase += dt * 9.0;
+            }
+
+            double[][] out = new double[2][];
+            for (int leg = 0; leg < 2; leg++) {
+                double side = leg == 0 ? 1.0 : -1.0; // 0 = 右 (+x), 1 = 左
+                double off = leg == 0 ? 0.0 : Math.PI;
+                double baseX = side * (LEG_HIP_PIVOT_OUT + 0.03 * clamp(crouchAmt, 0.0, 1.0));
+                // --- 地上歩行ターゲット (静止時はアイドルの重心移動を含む) ---
+                double th = phase + off;
+                double swing = -(strideLen / (2.0 * Math.PI)) * ampSm * Math.sin(th);
+                double liftAmp = (0.04 + 0.035 * speedSm) * ampSm * (wading ? 0.7 : 1.0);
+                double lift = liftAmp * Math.pow(Math.max(0.0, -Math.cos(th)), 0.75);
+                double swayX = Math.sin(idleTime * (2.0 * Math.PI / 4.5)) * 0.012;
+                double swayZ = Math.sin(idleTime * (2.0 * Math.PI / 9.0)) * 0.006;
+                double[] ground = {
+                        baseX + lastDirX * swing + (ampSm < 0.02 ? swayX : 0.0),
+                        -hipHeight + lift,
+                        lastDirZ * swing + (ampSm < 0.02 ? swayZ : 0.0)};
+                // --- 空中: 脚は少し後ろへ垂れ、膝が軽く曲がる ---
+                double[] air = {
+                        baseX,
+                        -hipHeight + 0.12 + 0.03 * Math.sin(idleTime * 1.7 + off),
+                        -0.10};
+                // --- 遊泳: フラッターキック (交互のシザーキック) ---
+                double sth = swimPhase + off;
+                double[] swim = {
+                        baseX,
+                        -hipHeight + 0.22 + 0.07 * Math.sin(sth + 1.2),
+                        0.15 * Math.sin(sth)};
+                // --- 騎乗: 着席ポーズ (大腿が前、脛は下) ---
+                double[] ride = {baseX, -hipHeight + 0.34, 0.30};
+                // --- 飛行/滑空: 脚は後ろへまっすぐ垂らす ---
+                double[] fly = {baseX, -hipHeight + 0.05, -0.14};
+                double[] t = ground;
+                t = lerp3(t, air, airSm);
+                t = lerp3(t, swim, swimSm);
+                t = lerp3(t, ride, rideSm);
+                t = lerp3(t, fly, flySm);
+                out[leg] = t;
+            }
+            return out;
+        }
     }
 
     @Override
@@ -415,6 +665,9 @@ public class ViveBridge extends JavaPlugin implements Listener {
         vrAbsentTicks.clear();
         armIkRight.clear();
         armIkLeft.clear();
+        legIkRight.clear();
+        legIkLeft.clear();
+        legMotion.clear();
         lastMirroredEquipment.clear();
         mannequinHeadItems.clear();
         geyserPoseActiveStands.clear();
@@ -436,6 +689,9 @@ public class ViveBridge extends JavaPlugin implements Listener {
         ikDebugLast.remove(ownerId);
         armIkRight.remove(ownerId);
         armIkLeft.remove(ownerId);
+        legIkRight.remove(ownerId);
+        legIkLeft.remove(ownerId);
+        legMotion.remove(ownerId);
         lastMirroredEquipment.remove(ownerId);
         mannequinHeadItems.remove(ownerId);
         ArmorStand stand = mannequins.remove(ownerId);
@@ -660,6 +916,64 @@ public class ViveBridge extends JavaPlugin implements Listener {
         }
     }
 
+    // ------------------------------------------------------------------
+    // v0.7.0: VSE のトラッキングモード (FBTMode) の反射取得。
+    // VivePlayer.vrPlayerState() -> VrPlayerState.fbtMode (enum) を引く。
+    // 値域は ARMS_ONLY / ARMS_LEGS / WITH_JOINTS (VSE 1.3.17 の実 jar を
+    // javap で確認済み)。脚データの実在判定そのものはメタデータの有無で
+    // 行い、こちらは status / ikdebug へ出すラベル専用。失敗したら
+    // 一度だけ警告して以降は null (= ラベル不明。検出はメタデータで継続)。
+    // ------------------------------------------------------------------
+    private static volatile java.lang.reflect.Method vseGetStateM;
+    private static volatile java.lang.reflect.Field vseFbtModeF;
+    private static volatile boolean vseStateResolved;
+    private boolean vseStateWarned;
+
+    /** VSE の FBTMode 名を返す。取れなければ null。 */
+    private String vseFbtModeLabel(Player player) {
+        if (!resolveVseOrientation()) {
+            return null;
+        }
+        try {
+            Object vivePlayer = vseGetVivePlayerM.invoke(null, player.getUniqueId());
+            if (vivePlayer == null) {
+                return null;
+            }
+            if (!vseStateResolved) {
+                synchronized (ViveBridge.class) {
+                    if (!vseStateResolved) {
+                        vseStateResolved = true;
+                        try {
+                            vseGetStateM = vivePlayer.getClass().getMethod("vrPlayerState");
+                            Object state = vseGetStateM.invoke(vivePlayer);
+                            if (state != null) {
+                                vseFbtModeF = state.getClass().getField("fbtMode");
+                            }
+                        } catch (Throwable t) {
+                            vseGetStateM = null;
+                            vseFbtModeF = null;
+                        }
+                    }
+                }
+            }
+            if (vseGetStateM == null || vseFbtModeF == null) {
+                return null;
+            }
+            Object state = vseGetStateM.invoke(vivePlayer);
+            if (state == null) {
+                return null;
+            }
+            Object mode = vseFbtModeF.get(state);
+            return mode != null ? mode.toString() : null;
+        } catch (Throwable t) {
+            if (!vseStateWarned) {
+                vseStateWarned = true;
+                getLogger().warning("VSE の FBTMode の取得に失敗しました (ラベル表示のみ無効): " + t);
+            }
+            return null;
+        }
+    }
+
     private boolean isVrPlayer(Player player) {
         return bodyPartPos(player, "head") != null;
     }
@@ -705,6 +1019,9 @@ public class ViveBridge extends JavaPlugin implements Listener {
             bodyYawLag.remove(entry.getKey());
             armIkRight.remove(entry.getKey());
             armIkLeft.remove(entry.getKey());
+            legIkRight.remove(entry.getKey());
+            legIkLeft.remove(entry.getKey());
+            legMotion.remove(entry.getKey());
             lastMirroredEquipment.remove(entry.getKey());
             mannequinHeadItems.remove(entry.getKey());
             ArmorStand stand = entry.getValue();
@@ -744,6 +1061,10 @@ public class ViveBridge extends JavaPlugin implements Listener {
                 // デモモードでは肘IKを使わない (デモポーズをそのまま送るため状態を捨てる)
                 armIkRight.remove(player.getUniqueId());
                 armIkLeft.remove(player.getUniqueId());
+                // 脚モーション層もデモでは使わない (デモポーズは防具立て側で完結する)
+                legIkRight.remove(player.getUniqueId());
+                legIkLeft.remove(player.getUniqueId());
+                legMotion.remove(player.getUniqueId());
                 updateDemoMannequin(player, stand);
             }
             // 本人の装備・手持ちをマネキンへ反映し、確定したポーズを Geyser 側へ送る (v0.5.0)
@@ -828,6 +1149,24 @@ public class ViveBridge extends JavaPlugin implements Listener {
         Location base = player.getLocation().clone();
         base.setYaw(bodyYaw);
         base.setPitch(0f);
+        // v0.7.0: 脚モーション層が有効な間は、物理しゃがみ (目の高さの
+        // 低下) とスニークを検出してマネキン全体を下げる。脚だけを
+        // 曲げる代用と違い、頭・胴・腕も一緒に下がるため本物の
+        // しゃがみに見える。脚は下がった股関節から実床へ IK で届かせ、
+        // 膝が自然に曲がる。腕の描画アンカーは下げた後の base から
+        // 復元するため、腕の計算系と描画は一致したままになる
+        LegMotionState legMs = null;
+        int legElapsed = Math.max(1, getConfig().getInt("update-interval-ticks", 2));
+        if (getConfig().getBoolean("leg-motion-layer", true)) {
+            legMs = legMotion.computeIfAbsent(player.getUniqueId(), id -> new LegMotionState());
+            if (legMs.prevTick >= 0) {
+                legElapsed = Math.max(1, tickCounter - legMs.prevTick);
+            }
+            double drop = updateCrouchDrop(player, legMs, headLoc, legElapsed);
+            if (drop > 0.0) {
+                base.setY(base.getY() - drop);
+            }
+        }
         stand.teleport(base);
 
         // 頭ポーズ: 体の向きとの相対角度にする
@@ -857,7 +1196,7 @@ public class ViveBridge extends JavaPlugin implements Listener {
             // Stage 3 (S3-1): 統合版向けに肘IKを解いて保持する (防具立て自体の
             // ポーズは従来どおり1セグメント。2セグメント化はプロパティ側のみ)
             updateArmIk(player, true, shoulder, rightHand,
-                    bodyPartPos(player, "rightelbow"), feet, forward, right);
+                    bodyPartPos(player, "rightelbow"), base, forward, right);
         } else {
             armIkRight.remove(player.getUniqueId());
         }
@@ -865,7 +1204,7 @@ public class ViveBridge extends JavaPlugin implements Listener {
             Location shoulder = shoulderBase.clone().add(right.clone().multiply(-0.24));
             stand.setLeftArmPose(directionToArmPose(shoulder, leftHand, forward, right));
             updateArmIk(player, false, shoulder, leftHand,
-                    bodyPartPos(player, "leftelbow"), feet, forward, right);
+                    bodyPartPos(player, "leftelbow"), base, forward, right);
         } else {
             armIkLeft.remove(player.getUniqueId());
         }
@@ -891,6 +1230,186 @@ public class ViveBridge extends JavaPlugin implements Listener {
             Location hip = hipBase.clone().add(right.clone().multiply(-0.11));
             stand.setLeftLegPose(directionToArmPose(hip, leftFoot, forward, right));
         }
+
+        // Stage 3 (S3-2, v0.7.0): 脚モーション層。統合版向けプロパティ
+        // (大腿/脛) を、検出したトラッキングモードに応じて実データ
+        // (FBT) または手続き生成 (3点) で駆動する。防具立て自体の脚
+        // ポーズ (上記) は従来どおりで、2セグメント化はプロパティ側のみ
+        if (legMs != null) {
+            updateLegMotion(player, legMs, base, forward, right, legElapsed);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // v0.7.0: しゃがみ検出 (スタンド下降量の決定)。
+    // 目の高さ (head.pos の足元からの高さ) の「普段の高さ」を基準として
+    // 保持し、そこからの低下分をしゃがみとみなす。基準は最大値を即時
+    // 採用しつつ、ゆっくり (0.008m/s) 忘れるため、着席プレイへの移行や
+    // セットアップ変更にも追従する。ジャンプでは頭と足が一緒に動くため
+    // 目の高さは変わらず、誤検出しない。下を向く動作での頭位置の低下は
+    // デッドバンド 0.05m で吸収する。スニークボタンは最低 0.22m の
+    // 下降を保証する (バニラのスニーク姿勢に相当)。
+    // ------------------------------------------------------------------
+    private double updateCrouchDrop(Player player, LegMotionState ms, Location headLoc,
+                                    int elapsedTicks) {
+        double dtSec = Math.max(1, elapsedTicks) / 20.0;
+        double eyeAbove = headLoc.getY() - player.getLocation().getY();
+        if (!ms.baselineInit) {
+            ms.eyeBaseline = eyeAbove;
+            ms.baselineInit = true;
+        } else if (eyeAbove > ms.eyeBaseline) {
+            ms.eyeBaseline = eyeAbove;
+        } else {
+            ms.eyeBaseline = Math.max(eyeAbove, ms.eyeBaseline - 0.008 * dtSec);
+        }
+        double target = clamp(ms.eyeBaseline - eyeAbove - 0.05, 0.0, 0.50);
+        if (player.isSneaking()) {
+            target = Math.max(target, 0.22);
+        }
+        if (player.isSwimming() || player.isGliding() || player.isFlying()
+                || player.isInsideVehicle()) {
+            target = 0.0;
+        }
+        double delta = clamp(target - ms.crouchDrop, -2.5 * dtSec, 2.0 * dtSec);
+        ms.crouchDrop += delta;
+        ms.crouchAmt = clamp(ms.crouchDrop / 0.50, 0.0, 1.0);
+        return ms.crouchDrop;
+    }
+
+    /** ワールド座標の足/膝を、脚ごとの股関節ピボット原点の体ローカルへ写して legDirs を解く。 */
+    private static double[][] legDirsFromWorld(Location footW, Location kneeW, Vector hipCenterW,
+                                               double sideSign, Vector forward, Vector right,
+                                               LegIkState scratch) {
+        Vector hipPivotW = hipCenterW.clone()
+                .add(right.clone().multiply(sideSign * LEG_HIP_PIVOT_OUT));
+        double[] foot = toBodyLocal(footW.toVector().subtract(hipPivotW), forward, right);
+        double[] knee = kneeW != null
+                ? toBodyLocal(kneeW.toVector().subtract(hipPivotW), forward, right) : null;
+        return legDirs(foot, knee, sideSign, scratch);
+    }
+
+    /** クロスフェードつきで (du, df) を確定させ、脚 IK 状態へ格納する。 */
+    private static void finishLegWithFade(LegIkState st, double[][] src,
+                                          double[] prevDu, double[] prevDf, double fade) {
+        double[] du = src[0];
+        double[] df = src[1];
+        if (fade < 1.0 && prevDu != null && prevDf != null) {
+            du = vecNorm(vecAdd(vecScale(prevDu, 1.0 - fade), vecScale(du, fade)));
+            df = vecNorm(vecAdd(vecScale(prevDf, 1.0 - fade), vecScale(df, fade)));
+        }
+        finishLegPose(du, df, st);
+    }
+
+    // ------------------------------------------------------------------
+    // Stage 3 (S3-2, v0.7.0): 脚モーション層の本体。
+    // 1) メタデータの有無から脚データの実在レベルを観測し、
+    //    ヒステリシス (昇格 0.3 秒 / 降格 0.5 秒) でトラッキング
+    //    モードを決める (設計判断: FBT 実データの有効判定は両足+
+    //    両膝が全て揃った場合のみ一括で行う)。
+    // 2) 実データ (FBT) と手続き生成 (3点) の両方を毎回解き、
+    //    モード側を採用する。切替時は 0.25 秒のクロスフェードで
+    //    (du, df) を混ぜ、足が跳ばないようにする。実データが
+    //    モード確定前に欠けた場合は手続き側へ即座に逃がす。
+    // ------------------------------------------------------------------
+    private void updateLegMotion(Player player, LegMotionState ms, Location base,
+                                 Vector forward, Vector right, int elapsedTicks) {
+        double dtSec = Math.max(1, elapsedTicks) / 20.0;
+        UUID id = player.getUniqueId();
+
+        Location rightFoot = bodyPartPos(player, "rightfoot");
+        Location leftFoot = bodyPartPos(player, "leftfoot");
+        Location rightKnee = bodyPartPos(player, "rightknee");
+        Location leftKnee = bodyPartPos(player, "leftknee");
+        int rawLevel = TRACK_PROC;
+        if (rightFoot != null && leftFoot != null) {
+            rawLevel = (rightKnee != null && leftKnee != null)
+                    ? TRACK_FBT_JOINTS : TRACK_FBT_LEGS;
+        }
+        ms.rawLevel = rawLevel;
+        ms.fbtModeLabel = vseFbtModeLabel(player);
+
+        // --- モード遷移 ---
+        ms.fadeTicks = Math.min(TRACK_FADE_TICKS, ms.fadeTicks + Math.max(1, elapsedTicks));
+        if (rawLevel == ms.mode) {
+            ms.candMode = rawLevel;
+            ms.candTicks = 0;
+        } else {
+            if (rawLevel != ms.candMode) {
+                ms.candMode = rawLevel;
+                ms.candTicks = 0;
+            }
+            ms.candTicks += Math.max(1, elapsedTicks);
+            int need = rawLevel > ms.mode ? TRACK_UPGRADE_TICKS : TRACK_DOWNGRADE_TICKS;
+            if (ms.candTicks >= need) {
+                ms.prevMode = ms.mode;
+                ms.mode = rawLevel;
+                ms.candTicks = 0;
+                ms.fadeTicks = 0;
+            }
+        }
+
+        // --- 実データ (FBT) の解 ---
+        Vector hipCenterW = base.toVector().add(new Vector(0, LEG_HIP_PIVOT_HEIGHT, 0));
+        double[][] fbtDirsR = null;
+        double[][] fbtDirsL = null;
+        double[] fbtFootR = null;
+        double[] fbtFootL = null;
+        boolean fbtGatedR = false;
+        boolean fbtGatedL = false;
+        if (rawLevel >= TRACK_FBT_LEGS) {
+            fbtDirsR = legDirsFromWorld(rightFoot,
+                    rawLevel == TRACK_FBT_JOINTS ? rightKnee : null,
+                    hipCenterW, 1.0, forward, right, ms.scratchR);
+            fbtFootR = ms.scratchR.dbgFoot;
+            fbtGatedR = ms.scratchR.dbgKneeGated;
+            fbtDirsL = legDirsFromWorld(leftFoot,
+                    rawLevel == TRACK_FBT_JOINTS ? leftKnee : null,
+                    hipCenterW, -1.0, forward, right, ms.scratchL);
+            fbtFootL = ms.scratchL.dbgFoot;
+            fbtGatedL = ms.scratchL.dbgKneeGated;
+        }
+
+        // --- 手続き生成 (3点) の解 ---
+        Vector vel = player.getVelocity();
+        double velX = vel.dot(right);
+        double velZ = vel.dot(forward);
+        Location pl = player.getLocation();
+        double distStep = 0.0;
+        if (ms.prevPlayerPos != null) {
+            distStep = Math.hypot(pl.getX() - ms.prevPlayerPos[0],
+                    pl.getZ() - ms.prevPlayerPos[2]);
+        }
+        ms.prevPlayerPos = new double[]{pl.getX(), pl.getY(), pl.getZ()};
+        double[][] targets = ms.gait.update(dtSec, velX, velZ, distStep,
+                player.isOnGround(), player.isInWater(), player.isSwimming(),
+                player.isSneaking(), ms.crouchAmt,
+                player.isFlying(), player.isGliding(), player.isInsideVehicle(),
+                LEG_HIP_PIVOT_HEIGHT - ms.crouchDrop);
+        double[] procFootR = {targets[0][0] - LEG_HIP_PIVOT_OUT, targets[0][1], targets[0][2]};
+        double[] procFootL = {targets[1][0] + LEG_HIP_PIVOT_OUT, targets[1][1], targets[1][2]};
+        double[][] procDirsR = legDirs(procFootR, null, 1.0, ms.scratchR);
+        double[][] procDirsL = legDirs(procFootL, null, -1.0, ms.scratchL);
+
+        // --- 採用とクロスフェード ---
+        boolean useFbt = ms.mode >= TRACK_FBT_LEGS && fbtDirsR != null && fbtDirsL != null;
+        double fade = ms.fadeTicks >= TRACK_FADE_TICKS
+                ? 1.0 : ms.fadeTicks / (double) TRACK_FADE_TICKS;
+        LegIkState stR = legIkRight.computeIfAbsent(id, k -> new LegIkState());
+        LegIkState stL = legIkLeft.computeIfAbsent(id, k -> new LegIkState());
+        finishLegWithFade(stR, useFbt ? fbtDirsR : procDirsR, ms.prevDuR, ms.prevDfR, fade);
+        finishLegWithFade(stL, useFbt ? fbtDirsL : procDirsL, ms.prevDuL, ms.prevDfL, fade);
+        ms.prevDuR = stR.outDu;
+        ms.prevDfR = stR.outDf;
+        ms.prevDuL = stL.outDu;
+        ms.prevDfL = stL.outDf;
+        int srcMode = useFbt ? ms.mode : TRACK_PROC;
+        stR.dbgSource = srcMode;
+        stL.dbgSource = srcMode;
+        stR.dbgFoot = useFbt ? fbtFootR : procFootR;
+        stL.dbgFoot = useFbt ? fbtFootL : procFootL;
+        stR.dbgKneeGated = useFbt && fbtGatedR;
+        stL.dbgKneeGated = useFbt && fbtGatedL;
+        ms.prevTick = tickCounter;
     }
 
     // ------------------------------------------------------------------
@@ -1064,6 +1583,28 @@ public class ViveBridge extends JavaPlugin implements Listener {
         v[24] = degrees(lLeg.getY());
         v[25] = degrees(lLeg.getZ());
         // vb_lshin_* (26..28) は 0
+        // Stage 3 (S3-2, v0.7.0): 脚モーション層の結果があればそちらで上書きする
+        // (大腿 = 股関節->膝方向の体フレーム絶対回転、脛 = 大腿からの相対回転)
+        if (ownerId != null) {
+            LegIkState rLegIk = legIkRight.get(ownerId);
+            if (rLegIk != null && rLegIk.thighDeg != null && rLegIk.shinDeg != null) {
+                v[17] = rLegIk.thighDeg[0];
+                v[18] = rLegIk.thighDeg[1];
+                v[19] = rLegIk.thighDeg[2];
+                v[20] = rLegIk.shinDeg[0];
+                v[21] = rLegIk.shinDeg[1];
+                v[22] = rLegIk.shinDeg[2];
+            }
+            LegIkState lLegIk = legIkLeft.get(ownerId);
+            if (lLegIk != null && lLegIk.thighDeg != null && lLegIk.shinDeg != null) {
+                v[23] = lLegIk.thighDeg[0];
+                v[24] = lLegIk.thighDeg[1];
+                v[25] = lLegIk.thighDeg[2];
+                v[26] = lLegIk.shinDeg[0];
+                v[27] = lLegIk.shinDeg[1];
+                v[28] = lLegIk.shinDeg[2];
+            }
+        }
         return v;
     }
 
@@ -1352,6 +1893,7 @@ public class ViveBridge extends JavaPlugin implements Listener {
                 dbgChest == null ? "none" : dbgChest.getType().name()));
         appendIkDebugArm(sb, "R", armIkRight.get(player.getUniqueId()), rightHand, rightRot);
         appendIkDebugArm(sb, "L", armIkLeft.get(player.getUniqueId()), leftHand, leftRot);
+        appendIkDebugLegs(sb, player);
         float[] props = currentPoseDegrees(stand);
         sb.append(" props=[");
         for (int i = 0; i < props.length; i++) {
@@ -1377,6 +1919,44 @@ public class ViveBridge extends JavaPlugin implements Listener {
                 st.dbgElbowGated ? 1 : 0,
                 fmtVec(st.dbgCtrlX),
                 fmtDeg(st.upperDeg), fmtDeg(st.foreDeg)));
+    }
+
+    /** v0.7.0: ikdebug へ脚モーション層の状態 (検出モード・歩行・脚ごとの解) を追加する。 */
+    private void appendIkDebugLegs(StringBuilder sb, Player player) {
+        LegMotionState ms = legMotion.get(player.getUniqueId());
+        if (ms == null) {
+            sb.append(" legs=off");
+            return;
+        }
+        sb.append(String.format(" legMode=%s raw=%d vseMode=%s drop=%.3f gaitPhase=%.2f speedSm=%.2f amp=%.2f",
+                trackModeName(ms.mode), ms.rawLevel,
+                ms.fbtModeLabel != null ? ms.fbtModeLabel : "?",
+                ms.crouchDrop, ms.gait.phase, ms.gait.speedSm, ms.gait.ampSm));
+        appendIkDebugLeg(sb, "R", legIkRight.get(player.getUniqueId()));
+        appendIkDebugLeg(sb, "L", legIkLeft.get(player.getUniqueId()));
+    }
+
+    private void appendIkDebugLeg(StringBuilder sb, String tag, LegIkState st) {
+        if (st == null || st.outDu == null) {
+            sb.append(" leg").append(tag).append("=none");
+            return;
+        }
+        sb.append(String.format(" leg%s src=%d foot=%s knee=%s du=%s df=%s flex=%.2f gated=%d thigh=%s shin=%s",
+                tag, st.dbgSource, fmtVec(st.dbgFoot), fmtVec(st.dbgKnee),
+                fmtVec(st.outDu), fmtVec(st.outDf), st.dbgFlex,
+                st.dbgKneeGated ? 1 : 0, fmtDeg(st.thighDeg), fmtDeg(st.shinDeg)));
+    }
+
+    /** トラッキングモードの表示名 (status / ikdebug 共用)。 */
+    private static String trackModeName(int mode) {
+        switch (mode) {
+            case TRACK_FBT_JOINTS:
+                return "FBT関節あり(実データ)";
+            case TRACK_FBT_LEGS:
+                return "FBT脚のみ(膝はIK推定)";
+            default:
+                return "3点(脚は手続き生成)";
+        }
     }
 
     private static String fmtLoc(Location l) {
@@ -1844,6 +2424,190 @@ public class ViveBridge extends JavaPlugin implements Listener {
         state.dbgTwist = twistApplied;
         state.dbgCtrlX = ctrlMat != null
                 ? new double[]{ctrlMat[0], ctrlMat[3], ctrlMat[6]} : null;
+    }
+
+    // ------------------------------------------------------------------
+    // Stage 3 (S3-2, v0.7.0): 脚の2ボーン IK。
+    // 腕 (solveArmIk) と同じ構造で、入力は股関節ピボット原点の
+    // 体ローカル座標。legDirs が (du, df) を決め、finishLegPose が
+    // 屈曲クランプ + フレーム決定 + Euler 化を行う。クロスフェードは
+    // 2つの由来の (du, df) を混ぜてから finishLegPose を1回だけ通す
+    // 形で実装する (updateLegMotion 参照)。
+    // ------------------------------------------------------------------
+
+    /**
+     * 足ターゲット (と実膝があればそれ) から大腿方向 du と脛方向 df を決める。
+     * 実膝が妥当性ゲート (過伸展 = 膝が前方へ折れる値、または骨長と
+     * 大きく外れる値) に触れた場合は棄却し、ポール IK へフォールバック
+     * する (state.dbgKneeGated に記録)。膝はポール (前方) で決めるため、
+     * この関数の出力が後方へ折れることはない。
+     */
+    private static double[][] legDirs(double[] foot, double[] kneeReal, double sideSign,
+                                      LegIkState state) {
+        boolean gated = false;
+        if (kneeReal != null) {
+            double dKnee = vecLen(kneeReal);
+            double[] rest0 = vecSub(foot, kneeReal);
+            if (dKnee < LEG_THIGH_LENGTH * 0.45 || dKnee > LEG_THIGH_LENGTH * 1.6
+                    || vecLen(rest0) < 1.0e-6) {
+                // 骨長と大きく外れる実膝はノイズとして棄却する
+                kneeReal = null;
+                gated = true;
+            } else {
+                // 過伸展ゲート: 屈曲が意味を持つ大きさで、脛の折れ方向が
+                // 前方 (+z) なら解剖学的にありえない (膝は後方へしか折れない)
+                double[] du0 = vecNorm(kneeReal);
+                double[] df0 = vecNorm(rest0);
+                double flex0 = Math.toDegrees(Math.acos(clamp(vecDot(du0, df0), -1.0, 1.0)));
+                double[] fold0 = perpComponent(df0, du0);
+                if (flex0 > LEG_KNEE_GATE_MIN_FLEX_DEG && fold0 != null && fold0[2] > 0.0) {
+                    kneeReal = null;
+                    gated = true;
+                }
+            }
+        }
+        state.dbgKneeGated = gated;
+        double[] du;
+        double[] df;
+        double[] kneePos;
+        if (kneeReal != null) {
+            // FBT: 実膝データを優先する (腕の FBT 経路と同じ)
+            kneePos = kneeReal.clone();
+            du = vecNorm(kneePos);
+            double[] rest = vecSub(foot, kneePos);
+            df = vecLen(rest) > 1.0e-9 ? vecNorm(rest) : du.clone();
+        } else if (vecLen(foot) < 1.0e-6) {
+            du = new double[]{0, -1, 0};
+            df = new double[]{0, -1, 0};
+            kneePos = new double[]{0, -LEG_THIGH_LENGTH, 0};
+        } else {
+            double d = vecLen(foot);
+            double[] hat = vecScale(foot, 1.0 / d);
+            double dC = Math.min(d, (LEG_THIGH_LENGTH + LEG_SHIN_LENGTH) * 0.99995);
+            dC = Math.max(dC, 0.02);
+            double[] pole = {sideSign * LEG_POLE_OUTWARD, LEG_POLE_DOWN, LEG_POLE_FORWARD};
+            double[] pHat = perpComponent(pole, hat);
+            if (pHat == null) {
+                pHat = perpComponent(new double[]{0, 0, 1}, hat);
+            }
+            if (pHat == null) {
+                pHat = perpComponent(new double[]{sideSign, 0, 0}, hat);
+            }
+            double cosA = clamp(
+                    (LEG_THIGH_LENGTH * LEG_THIGH_LENGTH + dC * dC
+                            - LEG_SHIN_LENGTH * LEG_SHIN_LENGTH)
+                            / (2.0 * LEG_THIGH_LENGTH * dC),
+                    -1.0, 1.0);
+            double sinA = Math.sqrt(Math.max(0.0, 1.0 - cosA * cosA));
+            du = vecNorm(vecAdd(vecScale(hat, cosA), vecScale(pHat, sinA)));
+            kneePos = vecScale(du, LEG_THIGH_LENGTH);
+            double[] rest = vecSub(foot, kneePos);
+            df = vecLen(rest) > 1.0e-9 ? vecNorm(rest) : du.clone();
+        }
+        state.dbgFoot = foot.clone();
+        state.dbgKnee = kneePos;
+        return new double[][]{du, df};
+    }
+
+    /**
+     * (du, df) から膝屈曲の解剖学的クランプ・フレーム決定・Euler 化を行い、
+     * state.thighDeg / state.shinDeg / state.outDu / state.outDf へ格納する。
+     * フレーム X のアンカーは腕と符号が逆で、ヒンジ軸 (法線) 自身へ寄せる:
+     * 脛は後方へ折れるため法線は +X 側になり、X = 法線 と置くことで
+     * まっすぐな脚で R = 恒等 (Euler 0) になり、脛の相対回転が
+     * 純ヒンジ (+屈曲, 0, 0) になる (腕は前方屈曲で法線が -X 側に
+     * なるため X = -法線 が等価だった)。
+     */
+    private static void finishLegPose(double[] du, double[] df, LegIkState state) {
+        double flexDeg = Math.toDegrees(Math.acos(clamp(vecDot(du, df), -1.0, 1.0)));
+        double[] rawCross = vecCross(du, df);
+        boolean crossValid = vecLen(rawCross) > 1.0e-6;
+        if (flexDeg > LEG_MAX_FLEX_DEG) {
+            double[] axis = crossValid ? perpComponent(vecNorm(rawCross), du) : null;
+            if (axis == null) {
+                axis = anyPerp(du);
+            }
+            df = rotateAboutAxis(du, axis, Math.toRadians(LEG_MAX_FLEX_DEG));
+            flexDeg = LEG_MAX_FLEX_DEG;
+            rawCross = vecCross(du, df);
+            crossValid = vecLen(rawCross) > 1.0e-6;
+        }
+        double[] normal = crossValid ? vecNorm(rawCross) : null;
+        double w = clamp((flexDeg - LEG_PLANE_BLEND_START_DEG)
+                / (LEG_PLANE_MIN_FLEX_DEG - LEG_PLANE_BLEND_START_DEG), 0.0, 1.0);
+        double[] x = solveLegFrameX(du, df, flexDeg, normal, w, state, true);
+        double[] negDu = vecScale(du, -1.0);
+        double[] zAxis = vecCross(x, negDu);
+        double[] rThigh = {
+                x[0], negDu[0], zAxis[0],
+                x[1], negDu[1], zAxis[1],
+                x[2], negDu[2], zAxis[2]
+        };
+        double[] rShin;
+        if (normal == null || flexDeg < 1.0e-9) {
+            rShin = rThigh;
+        } else {
+            rShin = matMultiply(rotationMatrix(normal, Math.toRadians(flexDeg)), rThigh);
+        }
+        double[] rRel = matMultiply(matTranspose(rThigh), rShin);
+        state.thighDeg = matrixToEulerDegrees(rThigh);
+        state.shinDeg = matrixToEulerDegrees(rRel);
+        state.outDu = du.clone();
+        state.outDf = df.clone();
+        state.dbgFlex = flexDeg;
+        state.dbgKnee = vecScale(du, LEG_THIGH_LENGTH);
+    }
+
+    /** 脚版のフレーム X 決定 (solveFrameX の符号違い。理由は finishLegPose の javadoc)。 */
+    private static double[] solveLegFrameX(double[] du, double[] df, double flexDeg,
+                                           double[] normal, double w, LegIkState state,
+                                           boolean commit) {
+        double[] foldDir = perpComponent(df, du);
+        double[] anchorTarget = foldDir != null
+                ? vecNorm(vecCross(du, foldDir))
+                : (normal != null ? normal.clone() : null);
+        double[] x;
+        if (state.frameX == null || state.prevDu == null) {
+            if (anchorTarget != null) {
+                x = anchorTarget;
+            } else {
+                double[] nInit = normal != null && flexDeg >= LEG_PLANE_MIN_FLEX_DEG
+                        ? normal : LEG_DEFAULT_NORMAL;
+                double[] rInit = armBoneRotation(du, nInit, w);
+                x = new double[]{rInit[0], rInit[3], rInit[6]};
+            }
+        } else {
+            x = transportFrameX(state.prevDu, du, state.frameX);
+            double[] xo = perpComponent(x, du);
+            x = xo != null ? xo : anyPerp(du);
+            if (anchorTarget != null && w > 0.0) {
+                double delta = Math.atan2(
+                        vecDot(vecCross(x, anchorTarget), du),
+                        clamp(vecDot(x, anchorTarget), -1.0, 1.0));
+                double step = clamp(delta * FRAME_CORRECTION_GAIN,
+                        Math.toRadians(-FRAME_CORRECTION_MAX_STEP_DEG),
+                        Math.toRadians(FRAME_CORRECTION_MAX_STEP_DEG));
+                if (Math.abs(step) > 1.0e-12) {
+                    x = vecNorm(rotateAboutAxis(x, du, step * w));
+                    double[] xo2 = perpComponent(x, du);
+                    if (xo2 != null) {
+                        x = xo2;
+                    }
+                }
+            }
+        }
+        if (commit) {
+            state.frameX = x;
+            state.prevDu = du.clone();
+        }
+        return x;
+    }
+
+    /** 脚 IK の単体エントリ (ハーネスと通常経路の共通入口)。 */
+    private static void solveLegIk(double[] foot, double[] kneeReal, double sideSign,
+                                   LegIkState state) {
+        double[][] dirs = legDirs(foot, kneeReal, sideSign, state);
+        finishLegPose(dirs[0], dirs[1], state);
     }
 
     /**
@@ -3594,8 +4358,16 @@ public class ViveBridge extends JavaPlugin implements Listener {
                 for (Player p : Bukkit.getOnlinePlayers()) {
                     if (isVrPlayer(p)) {
                         vrCount++;
+                        String legInfo = "";
+                        LegMotionState lms = legMotion.get(p.getUniqueId());
+                        if (lms != null) {
+                            legInfo = " / 脚トラッキング: " + trackModeName(lms.mode)
+                                    + (lms.fbtModeLabel != null
+                                            ? " (VSE: " + lms.fbtModeLabel + ")" : "");
+                        }
                         sender.sendMessage("[ViveBridge] VR: " + p.getName()
-                            + " / マネキン: " + (mannequins.containsKey(p.getUniqueId()) ? "あり" : "なし"));
+                            + " / マネキン: " + (mannequins.containsKey(p.getUniqueId()) ? "あり" : "なし")
+                            + legInfo);
                     }
                 }
                 sender.sendMessage("[ViveBridge] VRプレイヤー " + vrCount + " 人 / マネキン " + mannequins.size() + " 体"
@@ -3604,7 +4376,8 @@ public class ViveBridge extends JavaPlugin implements Listener {
                     + " / ヘッドフォールバック: " + (getConfig().getBoolean("mannequin-player-head-fallback", false) ? "ON" : "OFF")
                     + " / 非VR時マネキン非表示: " + (getConfig().getBoolean("mannequin-hide-when-not-vr", true)
                         ? "ON (" + Math.max(0, getConfig().getInt("mannequin-hide-delay-ticks", 60)) + " tick)" : "OFF")
-                    + " / 手首ツイスト連動: " + (getConfig().getBoolean("hand-twist-from-controller", true) ? "ON" : "OFF"));
+                    + " / 手首ツイスト連動: " + (getConfig().getBoolean("hand-twist-from-controller", true) ? "ON" : "OFF")
+                    + " / 脚モーション層: " + (getConfig().getBoolean("leg-motion-layer", true) ? "ON" : "OFF"));
                 return true;
         }
     }

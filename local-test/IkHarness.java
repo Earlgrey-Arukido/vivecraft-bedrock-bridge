@@ -908,6 +908,125 @@ public class IkHarness {
         return v == null ? "null" : String.format("(%.3f, %.3f, %.3f)", v[0], v[1], v[2]);
     }
 
+    // =====================================================================
+    // Series L (v0.7.0): leg IK solver + procedural gait generator
+    // =====================================================================
+    static Class<?> legStateCls;
+    static Method solveLegM;
+    static Field fThigh, fShin, fOutDu, fOutDf, fLegFlex, fLegGated, fLegFoot, fLegKnee;
+    static Class<?> gaitCls;
+    static Method gaitUpdateM;
+    static Field gPhaseF, gSpeedSmF, gAmpSmF, gDirZF;
+
+    static void initLegReflection() throws Exception {
+        Class<?> vb = Class.forName("io.github.earlgreyarukido.vivebridge.ViveBridge");
+        legStateCls = Class.forName("io.github.earlgreyarukido.vivebridge.ViveBridge$LegIkState");
+        solveLegM = vb.getDeclaredMethod("solveLegIk", double[].class, double[].class,
+                double.class, legStateCls);
+        solveLegM.setAccessible(true);
+        fThigh = legStateCls.getDeclaredField("thighDeg"); fThigh.setAccessible(true);
+        fShin = legStateCls.getDeclaredField("shinDeg"); fShin.setAccessible(true);
+        fOutDu = legStateCls.getDeclaredField("outDu"); fOutDu.setAccessible(true);
+        fOutDf = legStateCls.getDeclaredField("outDf"); fOutDf.setAccessible(true);
+        fLegFlex = legStateCls.getDeclaredField("dbgFlex"); fLegFlex.setAccessible(true);
+        fLegGated = legStateCls.getDeclaredField("dbgKneeGated"); fLegGated.setAccessible(true);
+        fLegFoot = legStateCls.getDeclaredField("dbgFoot"); fLegFoot.setAccessible(true);
+        fLegKnee = legStateCls.getDeclaredField("dbgKnee"); fLegKnee.setAccessible(true);
+        gaitCls = Class.forName("io.github.earlgreyarukido.vivebridge.ViveBridge$Gait");
+        gaitUpdateM = gaitCls.getDeclaredMethod("update", double.class, double.class, double.class,
+                double.class, boolean.class, boolean.class, boolean.class, boolean.class,
+                double.class, boolean.class, boolean.class, boolean.class, double.class);
+        gaitUpdateM.setAccessible(true);
+        gPhaseF = gaitCls.getDeclaredField("phase"); gPhaseF.setAccessible(true);
+        gSpeedSmF = gaitCls.getDeclaredField("speedSm"); gSpeedSmF.setAccessible(true);
+        gAmpSmF = gaitCls.getDeclaredField("ampSm"); gAmpSmF.setAccessible(true);
+        gDirZF = gaitCls.getDeclaredField("lastDirZ"); gDirZF.setAccessible(true);
+    }
+
+    static Object newLegState() throws Exception {
+        Constructor<?> c = legStateCls.getDeclaredConstructor();
+        c.setAccessible(true);
+        return c.newInstance();
+    }
+
+    static class LegOut {
+        float[] thigh, shin;
+        double[] du, df, knee, foot;
+        double flex;
+        boolean gated, nan;
+    }
+
+    static LegOut legStep(Object st, double[] foot, double[] knee, double side) throws Exception {
+        solveLegM.invoke(null, foot, knee, side, st);
+        LegOut o = new LegOut();
+        o.thigh = (float[]) fThigh.get(st);
+        o.shin = (float[]) fShin.get(st);
+        o.du = (double[]) fOutDu.get(st);
+        o.df = (double[]) fOutDf.get(st);
+        o.knee = (double[]) fLegKnee.get(st);
+        o.foot = (double[]) fLegFoot.get(st);
+        o.flex = fLegFlex.getDouble(st);
+        o.gated = fLegGated.getBoolean(st);
+        o.nan = o.thigh == null || o.shin == null
+                || Double.isNaN(o.thigh[0]) || Double.isNaN(o.shin[0])
+                || Double.isNaN(o.du[0]) || Double.isNaN(o.df[0]);
+        return o;
+    }
+
+    /** Reconstruct (du, df) from the emitted Euler pair, plugin convention. */
+    static double[][] reconLeg(float[] thigh, float[] shin) {
+        double[] rt = eulerToMatrix(thigh[0], thigh[1], thigh[2]);
+        double[] rs = matMul(rt, eulerToMatrix(shin[0], shin[1], shin[2]));
+        return new double[][]{
+                matVec(rt, new double[]{0, -1, 0}),
+                matVec(rs, new double[]{0, -1, 0})};
+    }
+
+    /** z of the shin's fold direction (perp component of df wrt du). <=0 = folds backward. */
+    static double foldZ(double[] du, double[] df) {
+        double[] f = perpComponent(df, du);
+        return f == null ? 0.0 : f[2];
+    }
+
+    static double vDist(double[] a, double[] b) { return vLen(vSub(a, b)); }
+
+    static class GaitSim {
+        final Object g;
+        GaitSim() throws Exception {
+            Constructor<?> c = gaitCls.getDeclaredConstructor();
+            c.setAccessible(true);
+            g = c.newInstance();
+        }
+        double[][] step(double dt, double vx, double vz, double dist, boolean ground,
+                        boolean water, boolean swim, boolean sneak, double crouch,
+                        boolean fly, boolean glide, boolean ride, double hipH) throws Exception {
+            return (double[][]) gaitUpdateM.invoke(g, dt, vx, vz, dist, ground, water, swim,
+                    sneak, crouch, fly, glide, ride, hipH);
+        }
+        /** 10 Hz updates, moving forward at v m/s with consistent distance steps. */
+        double[][] walk(double v, double seconds) throws Exception {
+            double[][] out = null;
+            int n = (int) Math.round(seconds * 10);
+            for (int i = 0; i < n; i++) {
+                out = step(0.1, 0.0, v, v * 0.1, true, false, false, false, 0.0,
+                        false, false, false, 0.75);
+            }
+            return out;
+        }
+        double[][] still(double seconds) throws Exception {
+            double[][] out = null;
+            int n = (int) Math.round(seconds * 10);
+            for (int i = 0; i < n; i++) {
+                out = step(0.1, 0.0, 0.0, 0.0, true, false, false, false, 0.0,
+                        false, false, false, 0.75);
+            }
+            return out;
+        }
+        double phase() throws Exception { return gPhaseF.getDouble(g); }
+        double amp() throws Exception { return gAmpSmF.getDouble(g); }
+        double dirZ() throws Exception { return gDirZF.getDouble(g); }
+    }
+
     public static void main(String[] args) throws Exception {
         if (args.length > 0 && args[0].equals("debug-twist")) {
             initReflection();
@@ -2335,6 +2454,265 @@ public class IkHarness {
                         String.format("endPen=%.4f", endPen));
                 check(tag + ": held end rests on shell", shPen <= 0.001 && shPen >= -0.06,
                         String.format("shellPen=%.4f", shPen));
+            }
+        }
+
+        // ================= Series L (v0.7.0): legs =================
+        {
+            initLegReflection();
+            System.out.println("== Series L: leg IK solver ==");
+            {
+                Object st = newLegState();
+                LegOut o = null;
+                for (int i = 0; i < 10; i++) o = legStep(st, new double[]{0, -0.75, 0}, null, 1.0);
+                check("L straight: no NaN", !o.nan, "");
+                // 完全伸展の特異点を避けるため、ソルバは到達距離に僅かな
+                // マージン (x0.99995) を持ち、直脚でも flex ~1.1 度の
+                // 「ほぼ直線」が正解 (膝の押し出し ~4mm、見た目には直線)
+                check("L straight: thigh ~ identity",
+                        Math.abs(o.thigh[0]) < 1.5 && Math.abs(o.thigh[2]) < 1.5
+                                && Math.abs(o.thigh[1]) < 6.0,
+                        String.format("thigh=%s", Arrays.toString(o.thigh)));
+                // thigh[1] (Y) はポールの外向き成分 (0.08/1.0) が作る
+                // ヒンジ軸の傾き atan(0.08) = 4.57 度で、du/df の正確さ
+                // には影響しない大腿軸まわりのツイスト。左右対称なら
+                // 自然なつま先の外開きとして読める (v0.7.0 で再ベース)
+                Object stL = newLegState();
+                LegOut oL = null;
+                for (int i = 0; i < 10; i++) oL = legStep(stL, new double[]{0, -0.75, 0}, null, -1.0);
+                check("L straight L: frame twist mirrors R",
+                        Math.abs(oL.thigh[1] + o.thigh[1]) < 1.0,
+                        String.format("thighL=%s thighR=%s",
+                                Arrays.toString(oL.thigh), Arrays.toString(o.thigh)));
+                check("L straight: shin ~ identity",
+                        Math.abs(o.shin[0]) < 1.5 && Math.abs(o.shin[1]) < 1.5
+                                && Math.abs(o.shin[2]) < 1.5,
+                        String.format("shin=%s", Arrays.toString(o.shin)));
+                double[][] rc = reconLeg(o.thigh, o.shin);
+                check("L straight: recon du == down", vDist(rc[0], new double[]{0, -1, 0}) < 0.02,
+                        String.format("du=%s", Arrays.toString(rc[0])));
+                check("L straight: flex ~ 0", o.flex < 2.0, String.format("flex=%.2f", o.flex));
+            }
+            double[][] footCases = {
+                {0, -0.55, 0.45}, {0, -0.55, -0.45}, {0.35, -0.65, 0}, {-0.35, -0.65, 0},
+                {0.2, -0.5, 0.2}, {0, -0.3, 0.1}, {0.1, -0.74, -0.05}
+            };
+            for (double[] foot : footCases) {
+                for (double side : new double[]{1.0, -1.0}) {
+                    Object st = newLegState();
+                    LegOut o = null;
+                    for (int i = 0; i < 6; i++) o = legStep(st, foot, null, side);
+                    String tag = String.format("L foot %s side %.0f",
+                            Arrays.toString(foot), side);
+                    check(tag + ": no NaN", !o.nan, "");
+                    double[][] rc = reconLeg(o.thigh, o.shin);
+                    check(tag + ": recon du", vDist(rc[0], o.du) < 1e-4,
+                            String.format("err=%.2e", vDist(rc[0], o.du)));
+                    check(tag + ": recon df", vDist(rc[1], o.df) < 1e-4,
+                            String.format("err=%.2e", vDist(rc[1], o.df)));
+                    check(tag + ": knee never folds forward",
+                            foldZ(o.du, o.df) <= 0.02 || o.flex < 1.0,
+                            String.format("foldZ=%.3f flex=%.1f", foldZ(o.du, o.df), o.flex));
+                    check(tag + ": flex in [0,150]", o.flex >= -0.01 && o.flex <= 150.01,
+                            String.format("flex=%.2f", o.flex));
+                    double[] hat = vNorm(foot);
+                    double[] perp = vSub(o.knee, vScale(hat, vDot(o.knee, hat)));
+                    check(tag + ": knee forward of hip-foot line", perp[2] > -0.005,
+                            String.format("perpZ=%.3f", perp[2]));
+                }
+            }
+            {
+                Object st = newLegState();
+                LegOut o = legStep(st, new double[]{0, -0.18, 0.04}, null, 1.0);
+                check("L close foot: flex clamped <= 150, no NaN",
+                        o.flex <= 150.01 && !o.nan, String.format("flex=%.2f", o.flex));
+            }
+            {
+                Object st = newLegState();
+                double[] foot = {0, -0.62, 0.30};
+                double[] knee = {0, -0.30, 0.22};
+                LegOut o = legStep(st, foot, knee, 1.0);
+                check("L real knee: not gated", !o.gated, "");
+                check("L real knee: du == knee dir", vDist(o.du, vNorm(knee)) < 1e-9,
+                        String.format("err=%.2e", vDist(o.du, vNorm(knee))));
+                check("L real knee: df == shin dir",
+                        vDist(o.df, vNorm(vSub(foot, knee))) < 1e-9,
+                        String.format("err=%.2e", vDist(o.df, vNorm(vSub(foot, knee)))));
+            }
+            {
+                Object st = newLegState();
+                LegOut o = legStep(st, new double[]{0, -0.62, 0.30},
+                        new double[]{0, -0.34, -0.10}, 1.0);
+                check("L hyperextended knee: gated", o.gated, "");
+                check("L hyperextended knee: pole knee folds back",
+                        foldZ(o.du, o.df) <= 0.02,
+                        String.format("foldZ=%.3f", foldZ(o.du, o.df)));
+            }
+            {
+                Object st = newLegState();
+                LegOut o = legStep(st, new double[]{0, -0.62, 0.30},
+                        new double[]{0, -0.05, 0.02}, 1.0);
+                check("L stub knee (bad length): gated", o.gated, "");
+            }
+
+            System.out.println("== Series L: gait generator ==");
+            {
+                GaitSim gs = new GaitSim();
+                double[][] t = gs.still(3.0);
+                check("L gait idle: feet at base",
+                        vDist(t[0], new double[]{0.125, -0.75, 0}) < 0.03
+                                && vDist(t[1], new double[]{-0.125, -0.75, 0}) < 0.03,
+                        String.format("R=%s L=%s", Arrays.toString(t[0]), Arrays.toString(t[1])));
+                check("L gait idle: amp ~ 0", gs.amp() < 0.01,
+                        String.format("amp=%.3f", gs.amp()));
+            }
+            {
+                GaitSim gs = new GaitSim();
+                gs.still(1.0);
+                double prevPhase = gs.phase();
+                double maxDPhase = 0;
+                boolean mono = true, nan = false, floorOk = true, antiPhase = true, foldOk = true;
+                double zMinR = 9, zMaxR = -9;
+                for (int i = 0; i < 40; i++) {
+                    double[][] t = gs.step(0.1, 0.0, 1.4, 0.14, true, false, false, false, 0.0,
+                            false, false, false, 0.75);
+                    double ph = gs.phase();
+                    double dp = ph - prevPhase;
+                    prevPhase = ph;
+                    if (dp < -1e-9) mono = false;
+                    maxDPhase = Math.max(maxDPhase, dp);
+                    if (Double.isNaN(t[0][0]) || Double.isNaN(t[1][0])) nan = true;
+                    if (t[0][1] < -0.75 - 1e-9 || t[1][1] < -0.75 - 1e-9) floorOk = false;
+                    if (i >= 20) {
+                        zMinR = Math.min(zMinR, t[0][2]);
+                        zMaxR = Math.max(zMaxR, t[0][2]);
+                        if (t[0][2] * t[1][2] > 0.002) antiPhase = false;
+                        for (int s = 0; s < 2; s++) {
+                            double[] footRel = {t[s][0] - (s == 0 ? 0.125 : -0.125),
+                                    t[s][1], t[s][2]};
+                            LegOut o = legStep(newLegState(), footRel, null, s == 0 ? 1.0 : -1.0);
+                            if (o.nan || foldZ(o.du, o.df) > 0.02) foldOk = false;
+                        }
+                    }
+                }
+                check("L gait walk: no NaN", !nan, "");
+                check("L gait walk: phase monotonic", mono, "");
+                check("L gait walk: phase step bounded", maxDPhase <= 1.8,
+                        String.format("maxDp=%.2f", maxDPhase));
+                check("L gait walk: phase advanced", prevPhase > 4.0,
+                        String.format("phase=%.1f", prevPhase));
+                check("L gait walk: direction forward", gs.dirZ() > 0.9,
+                        String.format("dirZ=%.2f", gs.dirZ()));
+                check("L gait walk: feet above floor", floorOk, "");
+                check("L gait walk: swing range", zMaxR - zMinR > 0.10,
+                        String.format("range=%.3f", zMaxR - zMinR));
+                check("L gait walk: anti-phase feet", antiPhase, "");
+                check("L gait walk: solved knees fold back", foldOk, "");
+                double[][] t = gs.still(3.0);
+                check("L gait stop: settles to base",
+                        vDist(t[0], new double[]{0.125, -0.75, 0}) < 0.035
+                                && vDist(t[1], new double[]{-0.125, -0.75, 0}) < 0.035,
+                        String.format("R=%s", Arrays.toString(t[0])));
+                check("L gait stop: amp decays", gs.amp() < 0.05,
+                        String.format("amp=%.3f", gs.amp()));
+            }
+            {
+                GaitSim gs = new GaitSim();
+                double maxZ = 0;
+                boolean nan = false;
+                for (int i = 0; i < 30; i++) {
+                    double[][] t = gs.step(0.1, 0.0, 7.0, 0.7, true, false, false, false, 0.0,
+                            false, false, false, 0.75);
+                    maxZ = Math.max(maxZ, Math.max(Math.abs(t[0][2]), Math.abs(t[1][2])));
+                    if (Double.isNaN(t[0][0])) nan = true;
+                }
+                check("L gait sprint: no NaN", !nan, "");
+                check("L gait sprint: swing capped", maxZ <= 0.37,
+                        String.format("maxZ=%.3f", maxZ));
+            }
+            {
+                GaitSim gs = new GaitSim();
+                gs.walk(1.4, 2.0);
+                double[] prev = null;
+                double maxJump = 0;
+                boolean nan = false;
+                double zMin = 9, zMax = -9, ySum = 0;
+                int n = 0;
+                for (int i = 0; i < 40; i++) {
+                    double[][] t = gs.step(0.1, 0.0, 0.8, 0.08, false, true, true, false, 0.0,
+                            false, false, false, 0.75);
+                    if (prev != null) maxJump = Math.max(maxJump, vDist(t[0], prev));
+                    prev = t[0].clone();
+                    if (Double.isNaN(t[0][0])) nan = true;
+                    if (i >= 30) {
+                        zMin = Math.min(zMin, t[0][2]);
+                        zMax = Math.max(zMax, t[0][2]);
+                        ySum += t[0][1];
+                        n++;
+                    }
+                }
+                check("L gait swim: no NaN", !nan, "");
+                check("L gait swim: transition smooth", maxJump < 0.30,
+                        String.format("maxJump=%.3f", maxJump));
+                check("L gait swim: flutter oscillates", zMax - zMin > 0.05,
+                        String.format("range=%.3f", zMax - zMin));
+                check("L gait swim: feet trail raised", ySum / n > -0.75 + 0.10,
+                        String.format("avgY=%.3f", ySum / n));
+            }
+            {
+                GaitSim gs = new GaitSim();
+                double[][] t = null;
+                for (int i = 0; i < 20; i++) {
+                    t = gs.step(0.1, 0.0, 0.0, 0.0, true, false, false, true, 0.6,
+                            false, false, false, 0.45);
+                }
+                check("L gait crouch: feet on lowered floor", Math.abs(t[0][1] + 0.45) < 1e-9,
+                        String.format("y=%.4f", t[0][1]));
+                LegOut o = legStep(newLegState(),
+                        new double[]{t[0][0] - 0.125, t[0][1], t[0][2]}, null, 1.0);
+                check("L gait crouch: knee bends", o.flex > 25.0,
+                        String.format("flex=%.1f", o.flex));
+                check("L gait crouch: knee folds back", foldZ(o.du, o.df) <= 0.02,
+                        String.format("foldZ=%.3f", foldZ(o.du, o.df)));
+            }
+            {
+                GaitSim gs = new GaitSim();
+                gs.walk(1.4, 1.0);
+                double[][] t = null;
+                for (int i = 0; i < 20; i++) {
+                    t = gs.step(0.1, 0.0, 1.4, 0.0, false, false, false, false, 0.0,
+                            false, false, false, 0.75);
+                }
+                check("L gait air: feet trail back", t[0][2] < 0.02 && t[1][2] < 0.02,
+                        String.format("zR=%.3f zL=%.3f", t[0][2], t[1][2]));
+                check("L gait air: feet raised", t[0][1] > -0.75 + 0.04,
+                        String.format("y=%.3f", t[0][1]));
+            }
+            {
+                GaitSim gs = new GaitSim();
+                gs.walk(1.4, 1.0);
+                double p0 = gs.phase();
+                gs.step(0.1, 0.0, 1.4, 5.0, true, false, false, false, 0.0,
+                        false, false, false, 0.75);
+                check("L gait teleport: phase frozen", Math.abs(gs.phase() - p0) < 1e-9,
+                        String.format("dp=%.2e", gs.phase() - p0));
+            }
+            {
+                GaitSim gs = new GaitSim();
+                double zMin = 9, zMax = -9;
+                boolean nan = false;
+                for (int i = 0; i < 30; i++) {
+                    double[][] t = gs.step(0.1, 0.0, -1.2, 0.12, true, false, false, false, 0.0,
+                            false, false, false, 0.75);
+                    zMin = Math.min(zMin, t[0][2]);
+                    zMax = Math.max(zMax, t[0][2]);
+                    if (Double.isNaN(t[0][0])) nan = true;
+                }
+                check("L gait backward: no NaN", !nan, "");
+                check("L gait backward: direction flips", gs.dirZ() < -0.9,
+                        String.format("dirZ=%.2f", gs.dirZ()));
+                check("L gait backward: swings", zMax - zMin > 0.10,
+                        String.format("range=%.3f", zMax - zMin));
             }
         }
 
