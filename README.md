@@ -7,6 +7,11 @@
 通常、Vivecraft の頭・腕・脚の動きは Vivecraft 同士でしか見えません。Geyser 経由の統合版プレイヤーには通常のプレイヤーモデルしか表示されません。
 本プラグインは、Vivecraft Spigot Extension (VSE) の開発者向けメタデータから VR プレイヤーのポーズを読み取り、追従する防具立て（マネキン）に同じポーズを取らせることで、Geyser 公式パック (GeyserIntegratedPack) の「防具立てカスタムポーズ」対応を通じて統合版へ動きを届けることを目指します。
 
+## サーバー接続情報
+
+- Java版: `mcgraw-pcos.tun.ply.gg`
+- 統合版 (Bedrock): `reliablebiscuit.wdn.gg` （ポート 19132）
+
 プロジェクトの背景・調査結果・フェーズ計画は [docs/PROJECT.md](docs/PROJECT.md) を参照してください。
 
 ## 動作環境
