@@ -43,7 +43,7 @@ import java.util.Set;
 import java.util.UUID;
 
 /**
- * VivecraftBedrockBridge (v0.6.2)
+ * VivecraftBedrockBridge (v0.6.3)
  *
  * Vivecraft (Java VR) プレイヤーのポーズを Vivecraft Spigot Extension (VSE) の
  * メタデータ経由で読み取り、追従する防具立て（マネキン）に反映するプラグイン。
@@ -83,6 +83,11 @@ public class ViveBridge extends JavaPlugin implements Listener {
     // (currentPoseDegrees) で参照する
     private final Map<UUID, ArmIkState> armIkRight = new HashMap<>();
     private final Map<UUID, ArmIkState> armIkLeft = new HashMap<>();
+    // v0.6.3: /vivebridge ikdebug のワンショットキャプチャ用。
+    // armed に入っているプレイヤーは次のポーズ更新で詳細記録をログへ出し、
+    // ikDebugLast にも残す (コマンド再実行で送信者へ表示する)
+    private final Set<UUID> ikDebugArmed = new HashSet<>();
+    private final Map<UUID, String> ikDebugLast = new HashMap<>();
     private org.bukkit.scheduler.BukkitTask tickTask = null;
     private int tickCounter = 0;
 
@@ -160,37 +165,55 @@ public class ViveBridge extends JavaPlugin implements Listener {
      * ロールを注入しないよう、意図的に鈍くしてある。 */
     private static final double FRAME_CORRECTION_MAX_STEP_DEG = 10.0;
 
-    // 胴体ボリューム (肩原点の体ローカル座標における楕円体)。パックの
-    // ジオメトリ (body キューブ: x ±4px / y 12〜24px / z ±2px) を肩ピボット
-    // (y=22px) 基準に直した箱をおおよそ包む楕円。中心は体の中心線側
-    // (-sideSign 方向) へ 0.30m、下へ 0.24m。腕を下ろした姿勢の肘
-    // (0,-0.25,0) や肩関節そのもの (原点) は楕円の外に出るよう調整済みで、
-    // 通常姿勢では押し出しは発動しない (発動は楕円内に入った点だけ)。
-    private static final double TORSO_CENTER_IN = 0.30;
+    // 胴体ボリューム (楕円体)。v0.6.3 でアンカー方式を変更した: 中心は
+    // 「プラグイン肩推定」基準でなく「描画される肩ピボット」基準で置く
+    // (下記の描画アンカー参照)。ピボットから内側 0.3725m・下方 0.24m。
+    // ピボット自体が体の中心線から ±0.3125m の位置にあるため、中心は
+    // 中心線を 0.06m 越えたあたりになる。腕を下ろした姿勢の肘や肩関節は
+    // 楕円の外に出るよう調整済みで、通常姿勢では押し出しは発動しない
+    private static final double TORSO_CENTER_IN_FROM_PIVOT = 0.3725;
     private static final double TORSO_CENTER_DOWN = 0.24;
     private static final double TORSO_RADIUS_X = 0.22;
     private static final double TORSO_RADIUS_Y = 0.40;
     private static final double TORSO_RADIUS_Z = 0.155;
 
     // ------------------------------------------------------------------
+    // v0.6.3: 描画アンカー (レンダリング原点とのずれ補正)
+    //
+    // v0.6.2 までのモデルは「プラグインの肩推定 (head.pos の 0.32m 下、
+    // 頭の中心から ±0.24m)」と「実際に描画される肩ピボット」が、x の
+    // 0.0725m 差を除いて一致する前提だった。しかし描画ピボットは
+    // マネキンの足元 + 22px = 1.375m に固定されており、プラグインの肩は
+    // 頭 (HMD) に追従する。目の高さが 1.62m でも +0.075m、1.50m なら
+    // +0.195m だけ描画側の肩・胴体が上にあり、頭を手へ寄せるリーン時は
+    // 水平方向にもずれる。このずれは方向追従には効かないが、胴体近傍の
+    // めり込み判定では致命的で、v0.6.2 の「ハーネスでは面一、実機では
+    // 前腕が埋まる」乖離の主因だった。そこで毎更新、足元位置とジオメ
+    // トリ実寸から描画ピボットのワールド位置を復元し、プラグイン肩推定
+    // からのオフセット (体ローカル) をソルバーへ渡す。楕円体・胴体
+    // ボックス・描画セグメントはすべてこのアンカー基準で評価する。
+    // anchorOff = (sideSign * 0.0725, 0, 0) のとき v0.6.2 のモデルと
+    // 完全に一致する (回帰検証はこの値で行う)。
+    // ------------------------------------------------------------------
+    /** 描画される肩ピボットの高さ (ジオメトリの腕ピボット y=22px)。 */
+    private static final double RENDER_PIVOT_HEIGHT = 1.375;
+    /** 描画される肩ピボットの体の中心線からの距離 (ジオメトリ |x| = 5px)。 */
+    private static final double RENDER_PIVOT_OUT = 0.3125;
+
+    // ------------------------------------------------------------------
     // v0.6.2: 描画セグメント (前腕カプセル + 手ボリューム) と胴体ボックスの
     // 干渉解消の定数。胴体ボックスはパックのジオメトリの実寸そのもの:
-    // body キューブ x ±4px = ±0.25m / y 12〜24px (肩ピボット y=22px 基準で
-    // 中心 -0.25m、半高 0.375m) / z ±2px = ±0.125m。中心の x はプラグインの
-    // 肩推定 (頭中心から ±0.24m) を原点とするため -sideSign・0.24。
-    // 描画される腕セグメントの位置は、ジオメトリの腕ピボット (|x| = 5px =
-    // 0.3125m) がプラグインの肩推定 (0.24m) より 0.0725m 外側にある分だけ
-    // ずれる。腕キューブは 4px 幅 (半径 0.125m)。モデル自体、腕の内面が
-    // 胴体側面へ 1px = 0.0625m 沈むのが素の重なり (フラッシュ) であり、
-    // 押し出しの目標は「めり込みがこの素の重なり以下」になること。
+    // body キューブ x ±4px = ±0.25m / y 12〜24px (中心は描画ピボットの
+    // 0.25m 下、半高 0.375m) / z ±2px = ±0.125m。中心の x は描画ピボット
+    // から中心線へ RENDER_PIVOT_OUT 戻した位置。腕キューブは 4px 幅
+    // (半径 0.125m)。モデル自体、腕の内面が胴体側面へ 1px = 0.0625m
+    // 沈むのが素の重なり (フラッシュ) であり、押し出しの目標は
+    // 「めり込みがこの素の重なり以下」になること。
     // ------------------------------------------------------------------
-    private static final double TORSO_BOX_CENTER_IN = 0.24;
-    private static final double TORSO_BOX_CENTER_DOWN = 0.25;
+    private static final double TORSO_BOX_DOWN_FROM_PIVOT = 0.25;
     private static final double TORSO_BOX_HALF_X = 0.25;
     private static final double TORSO_BOX_HALF_Y = 0.375;
     private static final double TORSO_BOX_HALF_Z = 0.125;
-    /** 描画ピボットとプラグイン肩推定の外側オフセット (5px - 3.84px = 1.16px)。 */
-    private static final double RENDER_PIVOT_OUT = 0.0725;
     /** 前腕カプセルの半径 (腕キューブ 4px 幅の半分)。 */
     private static final double ARM_SEGMENT_RADIUS = 0.125;
     /** 手ボリューム (手首から前腕方向へ伸ばすカプセル) の半径と長さ。 */
@@ -204,9 +227,27 @@ public class ViveBridge extends JavaPlugin implements Listener {
      * 経路が長くなる。暴走防止の安全弁として正味変位の倍程度に置く。 */
     private static final double SEGMENT_PUSH_STEP = 0.02;
     private static final int SEGMENT_PUSH_MAX_ITERS = 64;
-    private static final double SEGMENT_PUSH_MAX_TRAVEL = 0.50;
+    private static final double SEGMENT_PUSH_MAX_TRAVEL = 0.80;
     /** セグメント-ボックス距離のサンプル数 (最深点の特定用)。 */
     private static final int SEGMENT_SAMPLES = 24;
+
+    // ------------------------------------------------------------------
+    // v0.6.3: 手首ツイストの連動 (ワークストリーム A)
+    // コントローラの実回転 (VSE の "<hand>.rot" クォータニオン) から、
+    // 前腕軸 (df) まわりのツイストだけを取り出して前腕フレームへ加える。
+    // 基準は IK フレーム自身の X 軸で、コントローラの上向き (ローカル
+    // +Y) の df 垂直成分がフレーム X に一致するときツイスト 0
+    // (= v0.6.2 の挙動)。適用量はアンラップ + 1更新あたりの上限で
+    // 連続化し、解剖学アンカーが担う自己反転防止はベースフレーム側に
+    // 残るため、意図的なひねりと勝手な反転が競合しない。
+    // ------------------------------------------------------------------
+    /** ツイスト適用量の 1 更新あたりの上限 (度)。手首の動きは速いため
+     * フレーム補正 (10°) より大きく取る。10Hz 更新で最大 300 度/秒。 */
+    private static final double TWIST_MAX_STEP_DEG = 30.0;
+    /** ツイスト適用量の絶対上限 (度)。±180 のラップ特異点を避ける。 */
+    private static final double TWIST_MAX_DEG = 175.0;
+    /** コントローラ上向きの df 垂直成分がこれ未満ならツイストは不定として保持する。 */
+    private static final double TWIST_MIN_UP_PROJ = 0.15;
 
     /** Stage 3 (S3-1): 1本の腕の IK 状態。角度は度 (Euler XYZ の並びで格納)。 */
     private static final class ArmIkState {
@@ -217,6 +258,19 @@ public class ViveBridge extends JavaPlugin implements Listener {
         // 輸送して連続性を保つために保持する。未初期化なら null
         double[] frameX;
         double[] prevDu;
+        // v0.6.3: 適用中の手首ツイスト (度、アンラップ済み連続値)
+        double twistDeg;
+        boolean twistInit;
+        // v0.6.3: ikdebug キャプチャ用の最終解 (体ローカル、肩原点)
+        double[] dbgH;      // 入力の手位置
+        double[] dbgAnchor; // 描画アンカーオフセット
+        double[] dbgDu;     // 解いた上腕方向
+        double[] dbgDf;     // 解いた前腕方向
+        double[] dbgElbow;  // 補正後の肘位置
+        double[] dbgHand;   // 補正後の実効手位置
+        double dbgFlex;     // 屈曲角 (度)
+        double dbgTwist;    // 適用したツイスト (度)
+        double dbgGrow;     // この解で使った torsoGrow (防具マージン)
     }
 
     @Override
@@ -277,6 +331,8 @@ public class ViveBridge extends JavaPlugin implements Listener {
         UUID ownerId = event.getPlayer().getUniqueId();
         bodyYawLag.remove(ownerId);
         vrAbsentTicks.remove(ownerId);
+        ikDebugArmed.remove(ownerId);
+        ikDebugLast.remove(ownerId);
         armIkRight.remove(ownerId);
         armIkLeft.remove(ownerId);
         lastMirroredEquipment.remove(ownerId);
@@ -363,6 +419,39 @@ public class ViveBridge extends JavaPlugin implements Listener {
     private Location bodyPartPos(Player player, String part) {
         Object v = vseMeta(player, part + ".pos");
         return v instanceof Location ? (Location) v : null;
+    }
+
+    /**
+     * VSE の "<part>.rot" クォータニオン {w, x, y, z} (ワールド空間) を返す。
+     * 無ければ null。格納形式の揺れ (float[] / double[] / List) を吸収する。
+     */
+    private float[] bodyPartRot(Player player, String part) {
+        Object v = vseMeta(player, part + ".rot");
+        if (v instanceof float[]) {
+            return (float[]) v;
+        }
+        if (v instanceof double[]) {
+            double[] d = (double[]) v;
+            if (d.length < 4) {
+                return null;
+            }
+            return new float[]{(float) d[0], (float) d[1], (float) d[2], (float) d[3]};
+        }
+        if (v instanceof List) {
+            List<?> list = (List<?>) v;
+            if (list.size() < 4) {
+                return null;
+            }
+            float[] q = new float[4];
+            for (int i = 0; i < 4; i++) {
+                if (!(list.get(i) instanceof Number)) {
+                    return null;
+                }
+                q[i] = ((Number) list.get(i)).floatValue();
+            }
+            return q;
+        }
+        return null;
     }
 
     private boolean isVrPlayer(Player player) {
@@ -550,13 +639,19 @@ public class ViveBridge extends JavaPlugin implements Listener {
         Location shoulderBase = headLoc.clone().add(0, -0.32, 0);
         Location rightHand = bodyPartPos(player, "righthand");
         Location leftHand = bodyPartPos(player, "lefthand");
+        // v0.6.3: 描画アンカーの復元に足元位置、手首ツイスト連動に
+        // コントローラの実回転 (.rot) を使う
+        Location feet = player.getLocation();
+        float[] rightRot = bodyPartRot(player, "righthand");
+        float[] leftRot = bodyPartRot(player, "lefthand");
+        float[] headRot = bodyPartRot(player, "head");
         if (rightHand != null) {
             Location shoulder = shoulderBase.clone().add(right.clone().multiply(0.24));
             stand.setRightArmPose(directionToArmPose(shoulder, rightHand, forward, right));
             // Stage 3 (S3-1): 統合版向けに肘IKを解いて保持する (防具立て自体の
             // ポーズは従来どおり1セグメント。2セグメント化はプロパティ側のみ)
             updateArmIk(player, true, shoulder, rightHand,
-                    bodyPartPos(player, "rightelbow"), forward, right);
+                    bodyPartPos(player, "rightelbow"), rightRot, feet, forward, right);
         } else {
             armIkRight.remove(player.getUniqueId());
         }
@@ -564,9 +659,17 @@ public class ViveBridge extends JavaPlugin implements Listener {
             Location shoulder = shoulderBase.clone().add(right.clone().multiply(-0.24));
             stand.setLeftArmPose(directionToArmPose(shoulder, leftHand, forward, right));
             updateArmIk(player, false, shoulder, leftHand,
-                    bodyPartPos(player, "leftelbow"), forward, right);
+                    bodyPartPos(player, "leftelbow"), leftRot, feet, forward, right);
         } else {
             armIkLeft.remove(player.getUniqueId());
+        }
+        // v0.6.3: ikdebug のワンショットキャプチャ (コマンドで armed された
+        // プレイヤーのみ、次の更新で1回だけ詳細記録を残す)
+        if (ikDebugArmed.remove(player.getUniqueId())) {
+            String record = buildIkDebugRecord(player, stand, headLoc, headRot, feet, bodyYaw,
+                    rightHand, leftHand, rightRot, leftRot);
+            ikDebugLast.put(player.getUniqueId(), record);
+            getLogger().info(record);
         }
 
         // 脚ポーズ: FBT で足データがある場合のみ。
@@ -879,6 +982,26 @@ public class ViveBridge extends JavaPlugin implements Listener {
     //     合わせ、めり込みがモデル素の重なり (1px) を超える場合だけ
     //     肘と手ターゲットを脱出方向へ押し出す段を追加した
     //     (correctArmSegments)。楕円体の点押し出しは従来どおり併用する。
+    //
+    // v0.6.3 の変更 (v0.6.2 の実地フィードバック対応):
+    // (1) 「自分で手の角度を変えられない」: IK 経路ではツイストを
+    //     コントローラの実回転 (.rot) から決めていなかったため、手首を
+    //     ひねってもマネキンの手のロールが変わらなかった。コントローラ
+    //     上向きの df 垂直成分と IK フレーム X 軸のなす角をツイスト量と
+    //     して前腕へ上乗せする (solveArmIk 末尾)。アンラップ + 上限で
+    //     連続化し、回内・回外の往復でも跳ばない。
+    // (2) 「肩・胸タッチでまだ貫通する」: ハーネスと実機の乖離の主因は
+    //     描画アンカーのモデル誤りだった。プラグインの肩推定は頭に追従
+    //     するが、描画ピボットは足元 +1.375m に固定されており、目の
+    //     高さ次第で +0.075〜+0.245m、リーン時は水平にもずれる。楕円体・
+    //     ボックス・セグメント判定をすべて実アンカー (毎更新、足元と
+    //     ジオメトリ実寸から復元) 基準へ変更した。切り分け用の実測手段
+    //     として /vivebridge ikdebug (ワンショットキャプチャ) を追加。
+    // (3) 「気をつけ姿勢で肘だけ曲げると手が肩にめり込み、さらに曲げる
+    //     と反転祭り」: (2) のアンカーずれで肩まわりの判定がずれていた
+    //     ことに加え、手が肩に近い領域ではセグメント補正の効きが姿勢の
+    //     わずかな変化で入れ替わりやすかった。アンカー修正後のモデルで
+    //     屈曲スイープをハーネス検証し、補正の連続性を確認する。
     // ------------------------------------------------------------------
 
     /** マネキン (防具立て) のオーナー UUID を逆引きする。見つからなければ null。 */
@@ -893,14 +1016,130 @@ public class ViveBridge extends JavaPlugin implements Listener {
 
     /** 肩・手 (・肘) のワールド位置から、その腕の IK を解いて状態へ格納する。 */
     private void updateArmIk(Player player, boolean rightArm, Location shoulder, Location hand,
-                             Location elbow, Vector forward, Vector right) {
+                             Location elbow, float[] handRot, Location feet,
+                             Vector forward, Vector right) {
         Map<UUID, ArmIkState> map = rightArm ? armIkRight : armIkLeft;
         ArmIkState state = map.computeIfAbsent(player.getUniqueId(), id -> new ArmIkState());
+        double sideSign = rightArm ? 1.0 : -1.0;
         double[] h = toBodyLocal(hand.toVector().subtract(shoulder.toVector()), forward, right);
         double[] e = elbow != null
                 ? toBodyLocal(elbow.toVector().subtract(shoulder.toVector()), forward, right)
                 : null;
-        solveArmIk(h, e, rightArm ? 1.0 : -1.0, state);
+        // v0.6.3: 描画アンカー。描画される肩ピボット (足元 + 1.375m、
+        // 中心線から ±0.3125m) のワールド位置を復元し、プラグイン肩推定
+        // からのずれを体ローカルでソルバーへ渡す
+        Vector pivotWorld = feet.toVector()
+                .add(new Vector(0, RENDER_PIVOT_HEIGHT, 0))
+                .add(right.clone().multiply(sideSign * RENDER_PIVOT_OUT));
+        double[] anchorOff = toBodyLocal(pivotWorld.subtract(shoulder.toVector()), forward, right);
+        // v0.6.3: コントローラの上向き (ワールド) を体ローカルへ写す。
+        // クォータニオンの軸規約のうち「ローカル +Y がコントローラ上面の
+        // 外向き」という点だけを使う (ツイストの絶対ゼロは IK フレーム
+        // 基準で取るため、グリップの固定オフセットは ikdebug で実測して
+        // 校正できる)
+        double[] ctrlUp = null;
+        if (handRot != null && handRot.length >= 4) {
+            double[] rw = quatToMatrix(handRot);
+            Vector upWorld = new Vector(rw[1], rw[4], rw[7]);
+            ctrlUp = toBodyLocal(upWorld, forward, right);
+        }
+        boolean twistActive = getConfig().getBoolean("hand-twist-from-controller", true);
+        double twistGain = getConfig().getDouble("hand-twist-gain", 1.0);
+        // チェストプレート装着時は、バニラ防具ジオメトリの膨らみ (約 1px)
+        // の分だけ胴体ボックスを大きく見積もる (素肌ボックス基準の flush は
+        // 防具表面では約 1px の貫通になるため)。装備はプラグイン自身が
+        // ミラーしているので、ここで同じインベントリを見ればよい
+        org.bukkit.inventory.ItemStack chestItem = player.getInventory().getChestplate();
+        boolean chestWorn = chestItem != null
+                && chestItem.getType() != org.bukkit.Material.AIR;
+        double torsoGrow = chestWorn
+                ? Math.max(0.0, getConfig().getDouble("armor-torso-margin", 0.0625)) : 0.0;
+        solveArmIk(h, e, sideSign, anchorOff, twistActive ? ctrlUp : null,
+                twistActive, twistGain, torsoGrow, state);
+    }
+
+    /** クォータニオン {w, x, y, z} から回転行列 (行優先 3x3) を作る。 */
+    private static double[] quatToMatrix(float[] q) {
+        double w = q[0], x = q[1], y = q[2], z = q[3];
+        double n = Math.sqrt(w * w + x * x + y * y + z * z);
+        if (n < 1.0e-9) {
+            return new double[]{1, 0, 0, 0, 1, 0, 0, 0, 1};
+        }
+        w /= n;
+        x /= n;
+        y /= n;
+        z /= n;
+        return new double[]{
+                1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w),
+                2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w),
+                2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)
+        };
+    }
+
+    // ------------------------------------------------------------------
+    // v0.6.3: ikdebug キャプチャ (ワークストリーム B の実測手段)
+    // /vivebridge ikdebug で armed されたプレイヤーの次のポーズ更新時に、
+    // 生の VSE 入力 (head/hand の .pos と .rot、足元、bodyYaw) と、解いた
+    // 肘・手・送信プロパティ値を1レコードにまとめてログへ出す。ハーネスの
+    // モデルと実機の乖離 (描画アンカーの実測、.rot が部位ごとに生きて
+    // いるか等) を切り分けるための計測専用機能で、通常運用では発動しない。
+    // ------------------------------------------------------------------
+
+    private String buildIkDebugRecord(Player player, ArmorStand stand, Location headLoc,
+                                      float[] headRot, Location feet, float bodyYaw,
+                                      Location rightHand, Location leftHand,
+                                      float[] rightRot, float[] leftRot) {
+        StringBuilder sb = new StringBuilder("[ikdebug] ").append(player.getName());
+        sb.append(String.format(" bodyYaw=%.2f feet=%s head=%s headYaw=%.2f headPitch=%.2f headRot=%s",
+                bodyYaw, fmtLoc(feet), fmtLoc(headLoc), headLoc.getYaw(), headLoc.getPitch(), fmtQuat(headRot)));
+        sb.append(String.format(" eyeAboveFeet=%.3f", headLoc.getY() - feet.getY()));
+        org.bukkit.inventory.ItemStack dbgHelmet = player.getInventory().getHelmet();
+        org.bukkit.inventory.ItemStack dbgChest = player.getInventory().getChestplate();
+        sb.append(String.format(" helmet=%s chest=%s",
+                dbgHelmet == null ? "none" : dbgHelmet.getType().name(),
+                dbgChest == null ? "none" : dbgChest.getType().name()));
+        appendIkDebugArm(sb, "R", armIkRight.get(player.getUniqueId()), rightHand, rightRot);
+        appendIkDebugArm(sb, "L", armIkLeft.get(player.getUniqueId()), leftHand, leftRot);
+        float[] props = currentPoseDegrees(stand);
+        sb.append(" props=[");
+        for (int i = 0; i < props.length; i++) {
+            if (i > 0) {
+                sb.append(", ");
+            }
+            sb.append(POSE_PROPERTY_NAMES[i]).append(String.format("=%.2f", props[i]));
+        }
+        sb.append("]");
+        return sb.toString();
+    }
+
+    private void appendIkDebugArm(StringBuilder sb, String tag, ArmIkState st,
+                                  Location hand, float[] handRot) {
+        if (st == null || hand == null) {
+            sb.append(" arm").append(tag).append("=none");
+            return;
+        }
+        sb.append(String.format(" arm%s hand=%s handRot=%s", tag, fmtLoc(hand), fmtQuat(handRot)));
+        sb.append(String.format(" h=%s anchor=%s du=%s df=%s elbow=%s handEff=%s flex=%.2f twist=%.2f grow=%.3f upper=%s fore=%s",
+                fmtVec(st.dbgH), fmtVec(st.dbgAnchor), fmtVec(st.dbgDu), fmtVec(st.dbgDf),
+                fmtVec(st.dbgElbow), fmtVec(st.dbgHand), st.dbgFlex, st.dbgTwist, st.dbgGrow,
+                fmtDeg(st.upperDeg), fmtDeg(st.foreDeg)));
+    }
+
+    private static String fmtLoc(Location l) {
+        return l == null ? "null" : String.format("(%.3f,%.3f,%.3f)", l.getX(), l.getY(), l.getZ());
+    }
+
+    private static String fmtQuat(float[] q) {
+        return q == null || q.length < 4 ? "null"
+                : String.format("(%.4f,%.4f,%.4f,%.4f)", q[0], q[1], q[2], q[3]);
+    }
+
+    private static String fmtVec(double[] v) {
+        return v == null ? "null" : String.format("(%.4f,%.4f,%.4f)", v[0], v[1], v[2]);
+    }
+
+    private static String fmtDeg(float[] v) {
+        return v == null ? "null" : String.format("(%.2f,%.2f,%.2f)", v[0], v[1], v[2]);
     }
 
     /** ワールド方向ベクトルを体ローカル座標 (x=右, y=上, z=前) へ変換する。 */
@@ -910,21 +1149,37 @@ public class ViveBridge extends JavaPlugin implements Listener {
 
     /**
      * 肘IK本体。h は肩原点の手位置 (体ローカル)、elbowReal は実肘位置
-     * (あれば。体ローカル)、sideSign は右腕 +1 / 左腕 -1 (ポールの外側成分と
-     * 胴体楕円の中心オフセット用)。
+     * (あれば。体ローカル)、sideSign は右腕 +1 / 左腕 -1 (ポールの外側成分用)。
+     * anchorOff は描画アンカーオフセット (描画ピボット − プラグイン肩推定、
+     * 体ローカル)。胴体の楕円体・ボックスと描画セグメントはこのアンカー
+     * 基準で評価する。ctrlUp はコントローラの上向き (体ローカル、無ければ
+     * null)、twistActive / twistGain は手首ツイスト連動の有効化と倍率。
      * 結果は state.upperDeg / state.foreDeg へ度数で格納される。
      * どんな入力でも NaN や例外を出さない (退化ケースはクランプと既定値で処理)。
      */
-    private static void solveArmIk(double[] h, double[] elbowReal, double sideSign, ArmIkState state) {
+    private static void solveArmIk(double[] h, double[] elbowReal, double sideSign,
+                                   double[] anchorOff, double[] ctrlUp,
+                                   boolean twistActive, double twistGain,
+                                   double torsoGrow, ArmIkState state) {
+        // 描画アンカー (v0.6.3)。null の場合は v0.6.2 のモデルと一致する
+        // 既定値 (x の 0.0725m 差のみ) を使う
+        double[] anchor = anchorOff != null ? anchorOff
+                : new double[]{sideSign * (RENDER_PIVOT_OUT - 0.24), 0, 0};
+        // 胴体楕円の中心 (描画ピボット基準: 内側 0.3725m・下方 0.24m)
+        double[] ellCenter = {
+                anchor[0] - sideSign * TORSO_CENTER_IN_FROM_PIVOT,
+                anchor[1] - TORSO_CENTER_DOWN,
+                anchor[2]};
         // v0.6.1: 手の目標位置を胴体楕円の外へ押し出してから使う (埋没対策)
-        double[] hEff = pushOutOfTorso(h, sideSign);
+        // v0.6.3: torsoGrow (防具の膨らみ) は楕円の半径へも加える
+        double[] hEff = pushOutOfTorso(h, ellCenter, sideSign, torsoGrow);
         double[] du; // 上腕方向 (肩 -> 肘)
         double[] df; // 前腕方向 (肘 -> 手)
         double[] elbowPos; // 肘位置 (肩原点、体ローカル)。v0.6.2 のセグメント補正で使う
         if (elbowReal != null && vecLen(elbowReal) > 1.0e-6
                 && vecLen(vecSub(h, elbowReal)) > 1.0e-6) {
             // FBT: 実肘データを優先 (同設計の入力仕様)。実肘も楕円内なら押し出す
-            double[] e = pushOutOfTorso(elbowReal, sideSign);
+            double[] e = pushOutOfTorso(elbowReal, ellCenter, sideSign, torsoGrow);
             elbowPos = e;
             du = vecNorm(e);
             double[] rest = vecSub(hEff, e);
@@ -959,7 +1214,7 @@ public class ViveBridge extends JavaPlugin implements Listener {
             du = vecNorm(vecAdd(vecScale(hat, cosA), vecScale(pHat, sinA)));
             double[] elbow = vecScale(du, ARM_UPPER_LENGTH);
             // v0.6.1: 解いた肘が胴体楕円内なら表面へ押し出し、du / df を組み直す
-            double[] elbowPushed = pushOutOfTorso(elbow, sideSign);
+            double[] elbowPushed = pushOutOfTorso(elbow, ellCenter, sideSign, torsoGrow);
             if (elbowPushed != elbow) {
                 elbow = elbowPushed;
                 du = vecNorm(elbow);
@@ -980,7 +1235,7 @@ public class ViveBridge extends JavaPlugin implements Listener {
         // 最深点の脱出方向へ肘と手ターゲットを配分して押し出す (肘は上腕長
         // の球面上に保ち、折り畳み角の変化として吸収させる)。干渉しない
         // 姿勢では一切動かさない
-        double[][] segAdj = correctArmSegments(elbowPos, hEff, sideSign);
+        double[][] segAdj = correctArmSegments(elbowPos, hEff, anchor, sideSign, torsoGrow);
         if (segAdj[2][0] > 0.5) {
             elbowPos = segAdj[0];
             hEff = segAdj[1];
@@ -1086,23 +1341,75 @@ public class ViveBridge extends JavaPlugin implements Listener {
         } else {
             rFore = matMultiply(rotationMatrix(normal, Math.toRadians(flexDeg)), rUpper);
         }
+        // --- 手首ツイストの連動 (v0.6.3, ワークストリーム A) ---
+        // コントローラの上向きの df 垂直成分が、IK 前腕フレームの X 軸から
+        // どれだけ回っているかをツイスト量とし、前腕の絶対回転へ df まわり
+        // の回転として上乗せする。上向きがフレーム X に一致する姿勢が
+        // ツイスト 0 = v0.6.2 の挙動。適用量はアンラップして連続化し、
+        // 1 更新あたりの上限で滑らかに追従させる (ベースフレームの解剖学
+        // アンカーには触らないため、勝手な反転の自己回復は維持される)。
+        // ツイストは方向 (du / df) を変えないため、位置の解は不変。
+        double twistApplied = 0.0;
+        if (!twistActive) {
+            state.twistDeg = 0.0;
+            state.twistInit = false;
+        } else {
+            double[] cuP = ctrlUp != null ? perpComponent(ctrlUp, df) : null;
+            if (cuP != null) {
+                double[] xf = {rFore[0], rFore[3], rFore[6]};
+                double targetDeg = Math.toDegrees(Math.atan2(
+                        vecDot(vecCross(xf, cuP), df),
+                        clamp(vecDot(xf, cuP), -1.0, 1.0))) * twistGain;
+                double prev = state.twistInit ? state.twistDeg : 0.0;
+                // ±180 のラップをまたいでも連続になるよう、前回値に最も
+                // 近い等価角へアンラップしてから上限付きで寄せる
+                double unwrapped = targetDeg + 360.0 * Math.round((prev - targetDeg) / 360.0);
+                double step = clamp(unwrapped - prev, -TWIST_MAX_STEP_DEG, TWIST_MAX_STEP_DEG);
+                state.twistDeg = clamp(prev + step, -TWIST_MAX_DEG, TWIST_MAX_DEG);
+                state.twistInit = true;
+            } else if (state.twistInit) {
+                // 上向きが取れない (df と平行に近い等) 間はツイストを保持する
+                // (0 へ戻すと、境界でアイテムが小刻みに回ってしまうため)
+            }
+            twistApplied = state.twistInit ? state.twistDeg : 0.0;
+            if (Math.abs(twistApplied) > 1.0e-9) {
+                rFore = matMultiply(rotationMatrix(df, Math.toRadians(twistApplied)), rFore);
+            }
+        }
+
         double[] rRel = matMultiply(matTranspose(rUpper), rFore);
         state.upperDeg = matrixToEulerDegrees(rUpper);
         state.foreDeg = matrixToEulerDegrees(rRel);
+
+        // ikdebug 用の最終解の記録 (体ローカル、肩原点)
+        state.dbgH = h.clone();
+        state.dbgAnchor = anchor.clone();
+        state.dbgDu = du.clone();
+        state.dbgDf = df.clone();
+        state.dbgElbow = elbowPos.clone();
+        state.dbgHand = hEff.clone();
+        state.dbgFlex = flexDeg;
+        state.dbgGrow = torsoGrow;
+        state.dbgTwist = twistApplied;
     }
 
     /**
-     * 点 p (肩原点の体ローカル) が胴体楕円の内側にあれば、楕円の表面へ
-     * 押し出した新しい配列を返す。外側なら p そのまま (同一参照) を返す。
-     * 押し出しは楕円のスケール空間での放射方向 (中心付近の退化時は
-     * 外側+前方への既定方向を使う)。
+     * 点 p (肩原点の体ローカル) が胴体楕円 (中心 center) の内側にあれば、
+     * 楕円の表面へ押し出した新しい配列を返す。外側なら p そのまま
+     * (同一参照) を返す。押し出しは楕円のスケール空間での放射方向
+     * (中心付近の退化時は外側+前方への既定方向を使う)。
      */
-    private static double[] pushOutOfTorso(double[] p, double sideSign) {
-        double cx = -sideSign * TORSO_CENTER_IN;
-        double cy = -TORSO_CENTER_DOWN;
-        double qx = (p[0] - cx) / TORSO_RADIUS_X;
-        double qy = (p[1] - cy) / TORSO_RADIUS_Y;
-        double qz = p[2] / TORSO_RADIUS_Z;
+    private static double[] pushOutOfTorso(double[] p, double[] center, double sideSign,
+                                           double grow) {
+        double rx = TORSO_RADIUS_X + grow;
+        double ry = TORSO_RADIUS_Y + grow;
+        double rz = TORSO_RADIUS_Z + grow;
+        double cx = center[0];
+        double cy = center[1];
+        double cz = center[2];
+        double qx = (p[0] - cx) / rx;
+        double qy = (p[1] - cy) / ry;
+        double qz = (p[2] - cz) / rz;
         double q2 = qx * qx + qy * qy + qz * qz;
         if (q2 >= 1.0) {
             return p;
@@ -1111,7 +1418,7 @@ public class ViveBridge extends JavaPlugin implements Listener {
         double ux, uy, uz;
         if (q < 1.0e-6) {
             // ほぼ中心: 体の外側かつ前方へ逃がす (スケール空間の単位方向)
-            double[] dir = {-sideSign / TORSO_RADIUS_X, 0.0, 1.0 / TORSO_RADIUS_Z};
+            double[] dir = {-sideSign / rx, 0.0, 1.0 / rz};
             double dl = vecLen(dir);
             ux = dir[0] / dl;
             uy = 0.0;
@@ -1122,16 +1429,18 @@ public class ViveBridge extends JavaPlugin implements Listener {
             uz = qz / q;
         }
         return new double[]{
-                cx + ux * TORSO_RADIUS_X,
-                cy + uy * TORSO_RADIUS_Y,
-                uz * TORSO_RADIUS_Z
+                cx + ux * rx,
+                cy + uy * ry,
+                cz + uz * rz
         };
     }
 
     /**
      * v0.6.2: 描画セグメントと胴体ボックスの干渉を解消する。
      * elbow / hand は肩原点の体ローカル座標 (プラグイン推定系)。判定は
-     * 描画系 (腕ピボットの外側オフセットを加えた位置) で行う。
+     * 描画系 (描画アンカー anchorOff を加えた位置) で行い、胴体ボックスの
+     * 中心はアンカー + ピボット相対位置 (中心線方向へ RENDER_PIVOT_OUT、
+     * 下方 TORSO_BOX_DOWN_FROM_PIVOT) とする。
      * 戻り値: {補正後の肘, 補正後の手ターゲット, {押し出し回数}}。
      * 押し出し回数 0 の場合は入力と同値 (干渉なし = 一切触っていない)。
      *
@@ -1143,11 +1452,18 @@ public class ViveBridge extends JavaPlugin implements Listener {
      * 胸へ折る姿勢では最深点がセグメント中ほどに来て、肘が体の表面側へ
      * 回り込むことでセグメントが表面に沿うようになる。
      */
-    private static double[][] correctArmSegments(double[] elbowIn, double[] handIn, double sideSign) {
+    private static double[][] correctArmSegments(double[] elbowIn, double[] handIn,
+                                                 double[] anchorOff, double sideSign,
+                                                 double grow) {
         double[] elbow = elbowIn.clone();
         double[] hand = handIn.clone();
-        double[] off = {sideSign * RENDER_PIVOT_OUT, 0, 0};
-        double[] center = {-sideSign * TORSO_BOX_CENTER_IN, -TORSO_BOX_CENTER_DOWN, 0};
+        double[] off = anchorOff;
+        double[] center = {
+                anchorOff[0] - sideSign * RENDER_PIVOT_OUT,
+                anchorOff[1] - TORSO_BOX_DOWN_FROM_PIVOT,
+                anchorOff[2]};
+        double[] half = {
+                TORSO_BOX_HALF_X + grow, TORSO_BOX_HALF_Y + grow, TORSO_BOX_HALF_Z + grow};
         double elbowTravel = 0.0;
         double handTravel = 0.0;
         int pushes = 0;
@@ -1157,8 +1473,8 @@ public class ViveBridge extends JavaPlugin implements Listener {
             double[] dfNow = vecSub(hand, elbow);
             dfNow = vecLen(dfNow) > 1.0e-9 ? vecNorm(dfNow) : new double[]{0, -1, 0};
             double[] hend = vecAdd(w, vecScale(dfNow, HAND_SEGMENT_LENGTH));
-            double[] fi = segmentBoxDeepest(e, w, center);
-            double[] hi = segmentBoxDeepest(w, hend, center);
+            double[] fi = segmentBoxDeepest(e, w, center, half);
+            double[] hi = segmentBoxDeepest(w, hend, center, half);
             double penF = ARM_SEGMENT_RADIUS - fi[0];
             double penH = HAND_SEGMENT_RADIUS - hi[0];
             if (penF <= TORSO_FLUSH_PENETRATION && penH <= TORSO_FLUSH_PENETRATION) {
@@ -1189,6 +1505,52 @@ public class ViveBridge extends JavaPlugin implements Listener {
             }
             pushes++;
         }
+        // v0.6.3: 解析的仕上げ。刻み押し出しが反復上限や移動量上限で止まって
+        // 残留貫通がある場合、最深点の必要脱出量を丸ごと (上限の残り範囲で)
+        // 適用する反復を数回行い、保持ポーズでは確実に flush 以下へ収束
+        // させる。刻み方式だけだと、実入力の毎ティック変動で「あと少し」が
+        // 解けずに残り続け、埋没して見えることがあった
+        for (int round = 0; round < 10; round++) {
+            double[] e = vecAdd(elbow, off);
+            double[] w = vecAdd(hand, off);
+            double[] dfNow = vecSub(hand, elbow);
+            dfNow = vecLen(dfNow) > 1.0e-9 ? vecNorm(dfNow) : new double[]{0, -1, 0};
+            double[] hend = vecAdd(w, vecScale(dfNow, HAND_SEGMENT_LENGTH));
+            double[] fi = segmentBoxDeepest(e, w, center, half);
+            double[] hi = segmentBoxDeepest(w, hend, center, half);
+            double penF = ARM_SEGMENT_RADIUS - fi[0];
+            double penH = HAND_SEGMENT_RADIUS - hi[0];
+            if (penF <= TORSO_FLUSH_PENETRATION && penH <= TORSO_FLUSH_PENETRATION) {
+                break;
+            }
+            if (penF - TORSO_FLUSH_PENETRATION >= penH - TORSO_FLUSH_PENETRATION) {
+                double need = penF - TORSO_FLUSH_PENETRATION;
+                double[] esc = {fi[1], fi[2], fi[3]};
+                double t = fi[4];
+                double eAmt = Math.min(need * (1.0 - t),
+                        SEGMENT_PUSH_MAX_TRAVEL - elbowTravel);
+                double hAmt = Math.min(need * t,
+                        SEGMENT_PUSH_MAX_TRAVEL - handTravel);
+                if (eAmt <= 1.0e-9 && hAmt <= 1.0e-9) {
+                    break;
+                }
+                elbow = vecScale(vecNorm(vecAdd(elbow, vecScale(esc, Math.max(eAmt, 0.0)))),
+                        ARM_UPPER_LENGTH);
+                hand = vecAdd(hand, vecScale(esc, Math.max(hAmt, 0.0)));
+                elbowTravel += Math.max(eAmt, 0.0);
+                handTravel += Math.max(hAmt, 0.0);
+            } else {
+                double need = penH - TORSO_FLUSH_PENETRATION;
+                double[] esc = {hi[1], hi[2], hi[3]};
+                double hAmt = Math.min(need, SEGMENT_PUSH_MAX_TRAVEL - handTravel);
+                if (hAmt <= 1.0e-9) {
+                    break;
+                }
+                hand = vecAdd(hand, vecScale(esc, hAmt));
+                handTravel += hAmt;
+            }
+            pushes++;
+        }
         return new double[][]{elbow, hand, {pushes}};
     }
 
@@ -1197,12 +1559,13 @@ public class ViveBridge extends JavaPlugin implements Listener {
      * 最深点のパラメータ t} を返す。符号付き距離はボックス外で正、
      * 内側では「最近面までの深さ」の負値。
      */
-    private static double[] segmentBoxDeepest(double[] a, double[] b, double[] center) {
+    private static double[] segmentBoxDeepest(double[] a, double[] b, double[] center,
+                                              double[] half) {
         double[] best = null;
         for (int i = 0; i < SEGMENT_SAMPLES; i++) {
             double t = (double) i / (SEGMENT_SAMPLES - 1);
             double[] p = vecAdd(vecScale(a, 1.0 - t), vecScale(b, t));
-            double[] info = pointBoxSdEsc(p, center);
+            double[] info = pointBoxSdEsc(p, center, half);
             if (best == null || info[0] < best[0]) {
                 best = new double[]{info[0], info[1], info[2], info[3], t};
             }
@@ -1212,10 +1575,14 @@ public class ViveBridge extends JavaPlugin implements Listener {
 
     /**
      * 点 p と胴体ボックスの {符号付き距離, 脱出方向} を返す。外側では
-     * 最近点への方向、内側では最近面の外向き法線が脱出方向になる。
+     * 最近点への方向、内側では脱出方向になる。
+     * v0.6.3: 内側の脱出方向は「最近面の法線」から「ボックス二次形式の
+     * 勾配」へ変更した。最近面方式は、点が面の境界をまたぐたびに脱出
+     * 方向が 90 度単位で切り替わり、実入力の微振動と組み合わさると
+     * 補正が小刻みに跳ねる (反転祭りの一因)。勾配方向はボックス内部で
+     * 連続場になるため、切り替えの跳ねが消える。
      */
-    private static double[] pointBoxSdEsc(double[] p, double[] center) {
-        double[] half = {TORSO_BOX_HALF_X, TORSO_BOX_HALF_Y, TORSO_BOX_HALF_Z};
+    private static double[] pointBoxSdEsc(double[] p, double[] center, double[] half) {
         double[] rel = {p[0] - center[0], p[1] - center[1], p[2] - center[2]};
         double[] d = {
                 Math.abs(rel[0]) - half[0],
@@ -1247,8 +1614,20 @@ public class ViveBridge extends JavaPlugin implements Listener {
         if (depth[2] < depth[ax]) {
             ax = 2;
         }
-        double[] esc = {0, 0, 0};
-        esc[ax] = rel[ax] >= 0 ? 1.0 : -1.0;
+        // 勾配方向: g = (rel.x/hx^2, rel.y/hy^2, rel.z/hz^2) を正規化。
+        // 中心付近で勾配が消える場合は最近面法線へフォールバックする
+        double[] g = {
+                rel[0] / (half[0] * half[0]),
+                rel[1] / (half[1] * half[1]),
+                rel[2] / (half[2] * half[2])};
+        double gl = vecLen(g);
+        double[] esc;
+        if (gl > 1.0e-9) {
+            esc = vecScale(g, 1.0 / gl);
+        } else {
+            esc = new double[]{0, 0, 0};
+            esc[ax] = rel[ax] >= 0 ? 1.0 : -1.0;
+        }
         return new double[]{-depth[ax], esc[0], esc[1], esc[2]};
     }
 
@@ -1670,6 +2049,35 @@ public class ViveBridge extends JavaPlugin implements Listener {
                 scheduleTickTask();
                 sender.sendMessage("[ViveBridge] config を再読み込みし、更新間隔も再適用しました。");
                 return true;
+            case "ikdebug": {
+                // v0.6.3: 次のポーズ更新で生入力と解をキャプチャする
+                // (コマンド自体がゲート: vivebridge.admin = OP のみ)。
+                // 対象は送信者自身 (プレイヤーの場合) か、最初の VR プレイヤー
+                Player target = sender instanceof Player ? (Player) sender : null;
+                if (target == null || !isVrPlayer(target)) {
+                    target = null;
+                    for (Player p : Bukkit.getOnlinePlayers()) {
+                        if (isVrPlayer(p)) {
+                            target = p;
+                            break;
+                        }
+                    }
+                }
+                if (target == null) {
+                    sender.sendMessage("[ViveBridge] ikdebug: VR プレイヤーがいません。");
+                    return true;
+                }
+                String last = ikDebugLast.get(target.getUniqueId());
+                if (last != null) {
+                    for (String line : last.split("\n")) {
+                        sender.sendMessage(line);
+                    }
+                }
+                ikDebugArmed.add(target.getUniqueId());
+                sender.sendMessage("[ViveBridge] ikdebug: " + target.getName()
+                        + " の次のポーズ更新をキャプチャします。姿勢を保ってもう一度実行すると表示します (ログにも残ります)。");
+                return true;
+            }
             case "status":
             default:
                 int vrCount = 0;
@@ -1685,7 +2093,8 @@ public class ViveBridge extends JavaPlugin implements Listener {
                     + " / Java向けマネキン表示: " + (getConfig().getBoolean("show-mannequin-to-java", false) ? "ON" : "OFF")
                     + " / ヘッドフォールバック: " + (getConfig().getBoolean("mannequin-player-head-fallback", false) ? "ON" : "OFF")
                     + " / 非VR時マネキン非表示: " + (getConfig().getBoolean("mannequin-hide-when-not-vr", true)
-                        ? "ON (" + Math.max(0, getConfig().getInt("mannequin-hide-delay-ticks", 60)) + " tick)" : "OFF"));
+                        ? "ON (" + Math.max(0, getConfig().getInt("mannequin-hide-delay-ticks", 60)) + " tick)" : "OFF")
+                    + " / 手首ツイスト連動: " + (getConfig().getBoolean("hand-twist-from-controller", true) ? "ON" : "OFF"));
                 return true;
         }
     }

@@ -1,5 +1,5 @@
 name: VivecraftBedrockBridge
-version: 0.6.2
+version: 0.6.3
 main: io.github.earlgreyarukido.vivebridge.ViveBridge
 api-version: '1.21'
 description: Shows Vivecraft VR player poses to Bedrock players via a pose-following armor stand (mannequin) through Geyser.
@@ -8,7 +8,7 @@ softdepend: [Vivecraft-Spigot-Extension, floodgate, Geyser-Spigot]
 commands:
   vivebridge:
     description: VivecraftBedrockBridge の状態確認と設定リロード
-    usage: /vivebridge [status|reload]
+    usage: /vivebridge [status|reload|ikdebug]
     permission: vivebridge.admin
 permissions:
   vivebridge.admin:
