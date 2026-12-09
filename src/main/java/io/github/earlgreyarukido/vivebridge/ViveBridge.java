@@ -43,7 +43,7 @@ import java.util.Set;
 import java.util.UUID;
 
 /**
- * VivecraftBedrockBridge (v0.5.2)
+ * VivecraftBedrockBridge (v0.6.0)
  *
  * Vivecraft (Java VR) プレイヤーのポーズを Vivecraft Spigot Extension (VSE) の
  * メタデータ経由で読み取り、追従する防具立て（マネキン）に反映するプラグイン。
@@ -58,6 +58,7 @@ import java.util.UUID;
  * Phase 1: VSE メタデータからポーズが取得できることの実証 (debug ログ)
  * Phase 2: マネキンの追従と頭・腕・脚ポーズの反映
  * Stage 2: 拡張による定義差し替え (v0.4.0) とプロパティ駆動ポーズ (v0.5.0)
+ * Stage 3: 肘の2ボーン化 (v0.6.0, S3-1)。設計は docs/stage3-design.md
  *
  * VSE メタデータ仕様 (VSE ソース org.vivecraft.util.MetadataHelper より):
  *   部位キー: head / righthand / lefthand / waist / rightfoot / leftfoot /
@@ -76,6 +77,12 @@ public class ViveBridge extends JavaPlugin implements Listener {
     // マネキン削除ヒステリシス用カウンタで、VR 復帰時にリセットされる
     private final Map<UUID, Integer> vrAbsentTicks = new HashMap<>();
     private final Map<UUID, Float> bodyYawLag = new HashMap<>();
+    // Stage 3 (S3-1, v0.6.0): 肘IKの状態。オーナー UUID -> 腕ごとの IK 結果
+    // (上腕の絶対 Euler / 前腕の相対 Euler) と前フレームの肘平面法線。
+    // ポーズ計算 (updateMannequin) で解いて保持し、プロパティ送信
+    // (currentPoseDegrees) で参照する
+    private final Map<UUID, ArmIkState> armIkRight = new HashMap<>();
+    private final Map<UUID, ArmIkState> armIkLeft = new HashMap<>();
     private org.bukkit.scheduler.BukkitTask tickTask = null;
     private int tickCounter = 0;
 
@@ -111,6 +118,40 @@ public class ViveBridge extends JavaPlugin implements Listener {
             "vb_lshin_x", "vb_lshin_y", "vb_lshin_z"
     };
     private static final String POSE_PROPERTY_NAMESPACE = "vivecraftbedrockbridge";
+
+    // ------------------------------------------------------------------
+    // Stage 3 (S3-1) 肘の2ボーンIKの定数 (設計: docs/stage3-design.md)
+    // 骨の長さはパックのジオメトリ (pack/resource_pack/models/entity/
+    // vr_avatar.geo.json) のピボット間距離に合わせる: 肩ピボット y=22 ->
+    // 肘ピボット y=18 = 4px = 0.25m (上腕)、肘ピボット y=18 -> 前腕
+    // キューブ下端 (手首) y=12 = 6px = 0.375m (前腕)。
+    // ------------------------------------------------------------------
+    private static final double ARM_UPPER_LENGTH = 0.25;
+    private static final double ARM_FOREARM_LENGTH = 0.375;
+    // ポールベクトル (体ローカル座標: +X=右 / +Y=上 / +Z=前)。肘は体の
+    // 斜め後方・外側・下方へ逃がす (stage3-design.md の Q1 決定: 非FBT時の
+    // 簡易2ボーンIK代用)。外側成分は腕の左右で符号を反転させる
+    private static final double ELBOW_POLE_OUTWARD = 0.30;
+    private static final double ELBOW_POLE_DOWN = -1.0;
+    private static final double ELBOW_POLE_BACK = -0.55;
+    /** 肘の最大屈曲角 (解剖学的クランプ。同設計の指摘9: クランプ後に df を再生成する)。 */
+    private static final double ELBOW_MAX_FLEX_DEG = 160.0;
+    /**
+     * 肘平面の法線 (du x df) を信頼できる最小の屈曲角 (同設計の指摘8)。
+     * これ以上では法線がツイストを決める。これ未満はデッドゾーンとして
+     * 前フレームの法線を使い、平面合わせのブレンド率だけを落とす (指摘9)。
+     */
+    private static final double ELBOW_PLANE_MIN_FLEX_DEG = 15.0;
+    private static final double ELBOW_PLANE_BLEND_START_DEG = 5.0;
+    /** デッドゾーンで法線が未確定のときに使う初期値 (体ローカル)。腕を前に曲げる際のヒンジ軸の向き。 */
+    private static final double[] ELBOW_DEFAULT_NORMAL = {-1.0, 0.0, 0.0};
+
+    /** Stage 3 (S3-1): 1本の腕の IK 状態。角度は度 (Euler XYZ の並びで格納)。 */
+    private static final class ArmIkState {
+        float[] upperDeg; // 上腕: 体フレームでの絶対 Euler
+        float[] foreDeg;  // 前腕: 上腕からの相対 Euler
+        double[] prevNormal; // 前フレームで確定した肘平面法線 (体ローカル)。未確定なら null
+    }
 
     @Override
     public void onEnable() {
@@ -151,6 +192,8 @@ public class ViveBridge extends JavaPlugin implements Listener {
         }
         mannequins.clear();
         vrAbsentTicks.clear();
+        armIkRight.clear();
+        armIkLeft.clear();
         lastMirroredEquipment.clear();
         mannequinHeadItems.clear();
         geyserPoseActiveStands.clear();
@@ -168,6 +211,8 @@ public class ViveBridge extends JavaPlugin implements Listener {
         UUID ownerId = event.getPlayer().getUniqueId();
         bodyYawLag.remove(ownerId);
         vrAbsentTicks.remove(ownerId);
+        armIkRight.remove(ownerId);
+        armIkLeft.remove(ownerId);
         lastMirroredEquipment.remove(ownerId);
         mannequinHeadItems.remove(ownerId);
         ArmorStand stand = mannequins.remove(ownerId);
@@ -297,6 +342,8 @@ public class ViveBridge extends JavaPlugin implements Listener {
             vrAbsentTicks.remove(entry.getKey());
             restoreVisibility(owner);
             bodyYawLag.remove(entry.getKey());
+            armIkRight.remove(entry.getKey());
+            armIkLeft.remove(entry.getKey());
             lastMirroredEquipment.remove(entry.getKey());
             mannequinHeadItems.remove(entry.getKey());
             ArmorStand stand = entry.getValue();
@@ -333,6 +380,9 @@ public class ViveBridge extends JavaPlugin implements Listener {
                     logPose(player);
                 }
             } else {
+                // デモモードでは肘IKを使わない (デモポーズをそのまま送るため状態を捨てる)
+                armIkRight.remove(player.getUniqueId());
+                armIkLeft.remove(player.getUniqueId());
                 updateDemoMannequin(player, stand);
             }
             // 本人の装備・手持ちをマネキンへ反映し、確定したポーズを Geyser 側へ送る (v0.5.0)
@@ -437,10 +487,20 @@ public class ViveBridge extends JavaPlugin implements Listener {
         if (rightHand != null) {
             Location shoulder = shoulderBase.clone().add(right.clone().multiply(0.24));
             stand.setRightArmPose(directionToArmPose(shoulder, rightHand, forward, right));
+            // Stage 3 (S3-1): 統合版向けに肘IKを解いて保持する (防具立て自体の
+            // ポーズは従来どおり1セグメント。2セグメント化はプロパティ側のみ)
+            updateArmIk(player, true, shoulder, rightHand,
+                    bodyPartPos(player, "rightelbow"), forward, right);
+        } else {
+            armIkRight.remove(player.getUniqueId());
         }
         if (leftHand != null) {
             Location shoulder = shoulderBase.clone().add(right.clone().multiply(-0.24));
             stand.setLeftArmPose(directionToArmPose(shoulder, leftHand, forward, right));
+            updateArmIk(player, false, shoulder, leftHand,
+                    bodyPartPos(player, "leftelbow"), forward, right);
+        } else {
+            armIkLeft.remove(player.getUniqueId());
         }
 
         // 脚ポーズ: FBT で足データがある場合のみ。
@@ -565,9 +625,10 @@ public class ViveBridge extends JavaPlugin implements Listener {
     // ハンドルの取得経路: GeyserApi にはプロパティ参照 API がないため、
     // 差し替え済みエンティティの definition().properties() (公開 API) から
     // 識別子で照合して取得し、キャッシュする。
-    // プラグインが計算しない部位 (前腕・すね) は 0 を送る。胴は防具立ての
-    // BodyPose をそのまま使う (現状は常に 0 で、体の向きはエンティティ自体の
-    // 回転として別途届く)。
+    // 腕は Stage 3 (S3-1) の肘IK結果があればそちらを優先し、無ければ防具立て
+    // ポーズの1セグメント近似 + 前腕 0 に落ちる。すねは Stage 3 の後段
+    // (S3-2) までは 0。胴は防具立ての BodyPose をそのまま使う (現状は常に 0 で、
+    // 体の向きはエンティティ自体の回転として別途届く)。
     // 連携の失敗は tick ループを止めない (警告は最大 600 tick に1回)。
     // ------------------------------------------------------------------
 
@@ -586,17 +647,40 @@ public class ViveBridge extends JavaPlugin implements Listener {
         v[3] = degrees(body.getX());
         v[4] = degrees(body.getY());
         // torso_z のプロパティは存在しない
-        // 腕は v0.5.1 のねじれ除去変換を通す (下記 armSwingDegrees 参照)
+        // 腕は v0.5.1 のねじれ除去変換を通す (下記 armSwingDegrees 参照)。
+        // Stage 3 (S3-1, v0.6.0): 肘IKの結果がある腕はそちらで上書きする
+        // (上腕 = 肩->肘方向の体フレーム絶対回転、前腕 = 上腕からの相対回転)
         float[] rArmDeg = armSwingDegrees(rArm);
         v[5] = rArmDeg[0];
         v[6] = rArmDeg[1];
         v[7] = rArmDeg[2];
-        // vb_rfore_* (8..10) は前腕を個別に計算しないため 0
+        // vb_rfore_* (8..10) は IK が無い間は 0 (Stage 2 の1セグメント表示にフォールバック)
         float[] lArmDeg = armSwingDegrees(lArm);
         v[11] = lArmDeg[0];
         v[12] = lArmDeg[1];
         v[13] = lArmDeg[2];
-        // vb_lfore_* (14..16) は 0
+        // vb_lfore_* (14..16) は IK が無い間は 0
+        UUID ownerId = ownerOfStand(stand);
+        if (ownerId != null) {
+            ArmIkState rIk = armIkRight.get(ownerId);
+            if (rIk != null && rIk.upperDeg != null && rIk.foreDeg != null) {
+                v[5] = rIk.upperDeg[0];
+                v[6] = rIk.upperDeg[1];
+                v[7] = rIk.upperDeg[2];
+                v[8] = rIk.foreDeg[0];
+                v[9] = rIk.foreDeg[1];
+                v[10] = rIk.foreDeg[2];
+            }
+            ArmIkState lIk = armIkLeft.get(ownerId);
+            if (lIk != null && lIk.upperDeg != null && lIk.foreDeg != null) {
+                v[11] = lIk.upperDeg[0];
+                v[12] = lIk.upperDeg[1];
+                v[13] = lIk.upperDeg[2];
+                v[14] = lIk.foreDeg[0];
+                v[15] = lIk.foreDeg[1];
+                v[16] = lIk.foreDeg[2];
+            }
+        }
         v[17] = degrees(rLeg.getX());
         v[18] = degrees(rLeg.getY());
         v[19] = degrees(rLeg.getZ());
@@ -679,6 +763,307 @@ public class ViveBridge extends JavaPlugin implements Listener {
             euler = new double[]{ex, ey, ez};
         }
         return new float[]{degrees(euler[0]), degrees(euler[1]), degrees(euler[2])};
+    }
+
+    // ------------------------------------------------------------------
+    // Stage 3 (S3-1, v0.6.0): 肘の2ボーン化
+    // 設計は docs/stage3-design.md。計算はすべて体ローカル座標
+    // (x=右, y=上, z=前、肩を原点) で行い、回転は行列で合成して最後に
+    // 1回だけ Euler (Rz・Ry・Rx、armSwingDegrees と同じ分解) へ変換する。
+    //
+    // 入力の優先順位:
+    //   1. VSE の肘メタデータ (rightelbow.pos 等) がある場合 (FBT) は実位置を使う
+    //   2. 無い場合 (非FBT、本人を含む) は肩・手・ポールベクトルからの
+    //      簡易2ボーンIKで肘位置を推定する (同設計 Q1 決定)
+    // 出力: 上腕 = 静止方向 (0,-1,0) を du (肩->肘) へ向ける体フレーム絶対
+    // 回転、前腕 = R_u^-1 ・ R_f の相対回転。ツイストは手の向きからは決めず、
+    // 屈曲 15°以上では肘平面の法線 (du x df) で決め、それ未満のデッドゾーン
+    // では前フレームの法線の維持 + 平面合わせのブレンド率低下で連続性を保つ
+    // (同設計の指摘8/9)。これは v0.5.1 の swing-twist 分解と同じ役割分担で、
+    // swing (最短弧) を基準に平面側へ寄せるため、前腕が手のひねりを
+    // そのまま継承することはない。
+    // ------------------------------------------------------------------
+
+    /** マネキン (防具立て) のオーナー UUID を逆引きする。見つからなければ null。 */
+    private UUID ownerOfStand(ArmorStand stand) {
+        for (Map.Entry<UUID, ArmorStand> entry : mannequins.entrySet()) {
+            if (entry.getValue() == stand) {
+                return entry.getKey();
+            }
+        }
+        return null;
+    }
+
+    /** 肩・手 (・肘) のワールド位置から、その腕の IK を解いて状態へ格納する。 */
+    private void updateArmIk(Player player, boolean rightArm, Location shoulder, Location hand,
+                             Location elbow, Vector forward, Vector right) {
+        Map<UUID, ArmIkState> map = rightArm ? armIkRight : armIkLeft;
+        ArmIkState state = map.computeIfAbsent(player.getUniqueId(), id -> new ArmIkState());
+        double[] h = toBodyLocal(hand.toVector().subtract(shoulder.toVector()), forward, right);
+        double[] e = elbow != null
+                ? toBodyLocal(elbow.toVector().subtract(shoulder.toVector()), forward, right)
+                : null;
+        solveArmIk(h, e, rightArm ? 1.0 : -1.0, state);
+    }
+
+    /** ワールド方向ベクトルを体ローカル座標 (x=右, y=上, z=前) へ変換する。 */
+    private static double[] toBodyLocal(Vector w, Vector forward, Vector right) {
+        return new double[]{w.dot(right), w.getY(), w.dot(forward)};
+    }
+
+    /**
+     * 肘IK本体。h は肩原点の手位置 (体ローカル)、elbowReal は実肘位置
+     * (あれば。体ローカル)、sideSign は右腕 +1 / 左腕 -1 (ポールの外側成分用)。
+     * 結果は state.upperDeg / state.foreDeg へ度数で格納される。
+     * どんな入力でも NaN や例外を出さない (退化ケースはクランプと既定値で処理)。
+     */
+    private static void solveArmIk(double[] h, double[] elbowReal, double sideSign, ArmIkState state) {
+        double[] du; // 上腕方向 (肩 -> 肘)
+        double[] df; // 前腕方向 (肘 -> 手)
+        if (elbowReal != null && vecLen(elbowReal) > 1.0e-6
+                && vecLen(vecSub(h, elbowReal)) > 1.0e-6) {
+            // FBT: 実肘データを優先 (同設計の入力仕様)
+            du = vecNorm(elbowReal);
+            df = vecNorm(vecSub(h, elbowReal));
+        } else {
+            double d = vecLen(h);
+            if (d < 1.0e-6) {
+                // 手が肩とほぼ同位置: 真下に伸ばした姿勢として処理する
+                du = new double[]{0, -1, 0};
+                df = new double[]{0, -1, 0};
+            } else {
+                double[] hat = vecScale(h, 1.0 / d);
+                // 到達距離のクランプ: 伸ばし切りの少し手前で止める (特異点回避)
+                double dC = Math.min(d, (ARM_UPPER_LENGTH + ARM_FOREARM_LENGTH) * 0.999);
+                dC = Math.max(dC, 0.02);
+                // ポールベクトルの hat に垂直な成分 = 肘の逃げ方向
+                double[] pole = {sideSign * ELBOW_POLE_OUTWARD, ELBOW_POLE_DOWN, ELBOW_POLE_BACK};
+                double[] pHat = perpComponent(pole, hat);
+                if (pHat == null) {
+                    pHat = perpComponent(new double[]{0, 0, -1}, hat);
+                }
+                if (pHat == null) {
+                    pHat = perpComponent(new double[]{sideSign, 0, 0}, hat);
+                }
+                // 肩の角度 (余弦定理): du = hat・cosA + pHat・sinA
+                double cosA = clamp(
+                        (ARM_UPPER_LENGTH * ARM_UPPER_LENGTH + dC * dC
+                                - ARM_FOREARM_LENGTH * ARM_FOREARM_LENGTH)
+                                / (2.0 * ARM_UPPER_LENGTH * dC),
+                        -1.0, 1.0);
+                double sinA = Math.sqrt(Math.max(0.0, 1.0 - cosA * cosA));
+                du = vecNorm(vecAdd(vecScale(hat, cosA), vecScale(pHat, sinA)));
+                double[] elbow = vecScale(du, ARM_UPPER_LENGTH);
+                double[] rest = vecSub(h, elbow);
+                // 前腕の向きは実手位置基準 (届かない場合も手の方向を向く)
+                df = vecLen(rest) > 1.0e-9 ? vecNorm(rest) : du.clone();
+            }
+        }
+
+        // 肘の屈曲角と肘平面の法線
+        double flexDeg = Math.toDegrees(Math.acos(clamp(vecDot(du, df), -1.0, 1.0)));
+        double[] rawCross = vecCross(du, df);
+        double[] normal = null;
+        if (flexDeg >= ELBOW_PLANE_MIN_FLEX_DEG) {
+            if (vecLen(rawCross) > 1.0e-6) {
+                normal = vecNorm(rawCross);
+                // 符号連続性: 前フレームの法線と逆向きなら反転させる
+                if (state.prevNormal != null && vecDot(normal, state.prevNormal) < 0) {
+                    normal = vecScale(normal, -1.0);
+                }
+                state.prevNormal = normal;
+            }
+        }
+        if (normal == null) {
+            // デッドゾーン: 前フレームの法線を維持 (無ければ既定値)
+            normal = state.prevNormal != null ? state.prevNormal : ELBOW_DEFAULT_NORMAL;
+        }
+        // 解剖学的クランプ: 屈曲が上限を超えたら、法線まわりの回転で df を再生成する (指摘9)。
+        // 回転軸は符号連続性の補正を受けていない現在の肘平面 (rawCross) から取る
+        // (軸の符号で再生成先の側が決まるため、現在の形状を正とする)
+        if (flexDeg > ELBOW_MAX_FLEX_DEG) {
+            double[] axis = vecLen(rawCross) > 1.0e-6 ? perpComponent(vecNorm(rawCross), du) : null;
+            if (axis == null) {
+                axis = anyPerp(du);
+            }
+            df = rotateAboutAxis(du, axis, Math.toRadians(ELBOW_MAX_FLEX_DEG));
+            flexDeg = ELBOW_MAX_FLEX_DEG;
+        }
+
+        // 平面合わせのブレンド率: デッドゾーン (屈曲小) では落とし、
+        // swing (最短弧) 基準の姿勢へ寄せる (指摘9の「ブレンド率を落とす」)
+        double w = clamp((flexDeg - ELBOW_PLANE_BLEND_START_DEG)
+                / (ELBOW_PLANE_MIN_FLEX_DEG - ELBOW_PLANE_BLEND_START_DEG), 0.0, 1.0);
+        double[] rUpper = armBoneRotation(du, normal, w);
+        double[] rFore = armBoneRotation(df, normal, w);
+        double[] rRel = matMultiply(matTranspose(rUpper), rFore);
+        state.upperDeg = matrixToEulerDegrees(rUpper);
+        state.foreDeg = matrixToEulerDegrees(rRel);
+    }
+
+    /**
+     * 静止方向 (0,-1,0) を d へ向ける骨回転行列 (行優先 3x3)。
+     * 基本は v0.5.1 と同じ swing (最短弧) で、twist は肘平面の法線 n の
+     * 方向へブレンド率 w で寄せる。w=0 なら従来の swing そのもの。
+     */
+    private static double[] armBoneRotation(double[] d, double[] normal, double w) {
+        double[] swing = swingMatrix(d);
+        if (w <= 0.0) {
+            return swing;
+        }
+        // swing フレームのローカル X 軸 (行列の第1列) を、n の d 垂直成分へ回す twist 角。
+        // ヒンジ軸は向きを持たないため、符号は swing 側に近い方を選ぶ
+        // (逆向きへ合わせると腕が長軸まわりに約180°ロールしてしまう)
+        double[] xSwing = {swing[0], swing[3], swing[6]};
+        double[] nOrtho = perpComponent(normal, d);
+        if (nOrtho == null) {
+            return swing;
+        }
+        if (vecDot(xSwing, nOrtho) < 0) {
+            nOrtho = vecScale(nOrtho, -1.0);
+        }
+        double phi = Math.atan2(vecDot(vecCross(xSwing, nOrtho), d), clamp(vecDot(xSwing, nOrtho), -1.0, 1.0));
+        if (Math.abs(phi) < 1.0e-9) {
+            return swing;
+        }
+        return matMultiply(rotationMatrix(d, phi * w), swing);
+    }
+
+    /** (0,-1,0) から d への最短弧回転の行列。armSwingDegrees の swing 抽出と同じ式。 */
+    private static double[] swingMatrix(double[] d) {
+        double qx = -d[2];
+        double qy = 0.0;
+        double qz = d[0];
+        double qw = 1.0 - d[1];
+        double norm = Math.sqrt(qx * qx + qy * qy + qz * qz + qw * qw);
+        if (norm < 1.0e-9) {
+            // d が静止方向と真逆 (腕を真上): X 軸まわり 180 度
+            return new double[]{1, 0, 0, 0, -1, 0, 0, 0, -1};
+        }
+        qx /= norm;
+        qy /= norm;
+        qz /= norm;
+        qw /= norm;
+        return new double[]{
+                1.0 - 2.0 * (qy * qy + qz * qz), 2.0 * (qx * qy - qz * qw), 2.0 * (qx * qz + qy * qw),
+                2.0 * (qx * qy + qz * qw), 1.0 - 2.0 * (qx * qx + qz * qz), 2.0 * (qy * qz - qx * qw),
+                2.0 * (qx * qz - qy * qw), 2.0 * (qy * qz + qx * qw), 1.0 - 2.0 * (qx * qx + qy * qy)
+        };
+    }
+
+    /** 単位軸 axis まわり angle (ラジアン) の回転行列 (Rodrigues)。 */
+    private static double[] rotationMatrix(double[] axis, double angle) {
+        double x = axis[0], y = axis[1], z = axis[2];
+        double c = Math.cos(angle), s = Math.sin(angle), t = 1.0 - c;
+        return new double[]{
+                c + x * x * t, x * y * t - z * s, x * z * t + y * s,
+                y * x * t + z * s, c + y * y * t, y * z * t - x * s,
+                z * x * t - y * s, z * y * t + x * s, c + z * z * t
+        };
+    }
+
+    private static double[] rotateAboutAxis(double[] v, double[] axis, double angle) {
+        return matVec(rotationMatrix(axis, angle), v);
+    }
+
+    /** 行列 (Rz・Ry・Rx 合成) を Euler 角 (度) へ分解する。armSwingDegrees と同じ抽出式。 */
+    private static float[] matrixToEulerDegrees(double[] m) {
+        double ey = Math.asin(clamp(-m[6], -1.0, 1.0));
+        double ex;
+        double ez;
+        if (Math.abs(Math.cos(ey)) > 1.0e-6) {
+            ex = Math.atan2(m[7], m[8]);
+            ez = Math.atan2(m[3], m[0]);
+        } else {
+            ez = 0.0;
+            ex = Math.atan2(-m[5], m[4]);
+        }
+        return new float[]{
+                (float) Math.toDegrees(ex),
+                (float) Math.toDegrees(ey),
+                (float) Math.toDegrees(ez)
+        };
+    }
+
+    // --- 小物ベクトル/行列演算 (double[3] / 行優先 double[9]) ---
+
+    private static double clamp(double v, double lo, double hi) {
+        return Math.max(lo, Math.min(hi, v));
+    }
+
+    private static double[] vecAdd(double[] a, double[] b) {
+        return new double[]{a[0] + b[0], a[1] + b[1], a[2] + b[2]};
+    }
+
+    private static double[] vecSub(double[] a, double[] b) {
+        return new double[]{a[0] - b[0], a[1] - b[1], a[2] - b[2]};
+    }
+
+    private static double[] vecScale(double[] a, double s) {
+        return new double[]{a[0] * s, a[1] * s, a[2] * s};
+    }
+
+    private static double vecDot(double[] a, double[] b) {
+        return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    }
+
+    private static double[] vecCross(double[] a, double[] b) {
+        return new double[]{
+                a[1] * b[2] - a[2] * b[1],
+                a[2] * b[0] - a[0] * b[2],
+                a[0] * b[1] - a[1] * b[0]
+        };
+    }
+
+    private static double vecLen(double[] a) {
+        return Math.sqrt(vecDot(a, a));
+    }
+
+    /** 正規化。退化入力 (ほぼゼロ) では真下 (0,-1,0) を返し、NaN を出さない。 */
+    private static double[] vecNorm(double[] a) {
+        double l = vecLen(a);
+        if (l < 1.0e-12) {
+            return new double[]{0, -1, 0};
+        }
+        return vecScale(a, 1.0 / l);
+    }
+
+    /** v の axis (単位) に垂直な成分を正規化して返す。成分がほぼ無ければ null。 */
+    private static double[] perpComponent(double[] v, double[] axis) {
+        double[] p = vecSub(v, vecScale(axis, vecDot(v, axis)));
+        double l = vecLen(p);
+        return l < 1.0e-6 ? null : vecScale(p, 1.0 / l);
+    }
+
+    /** d と平行でない軸から作る、d の任意の垂直単位ベクトル。 */
+    private static double[] anyPerp(double[] d) {
+        double[] a = Math.abs(d[0]) < 0.9 ? new double[]{1, 0, 0} : new double[]{0, 1, 0};
+        double[] p = perpComponent(a, d);
+        return p != null ? p : new double[]{0, 0, 1};
+    }
+
+    private static double[] matMultiply(double[] a, double[] b) {
+        double[] r = new double[9];
+        for (int row = 0; row < 3; row++) {
+            for (int col = 0; col < 3; col++) {
+                r[row * 3 + col] = a[row * 3] * b[col]
+                        + a[row * 3 + 1] * b[3 + col]
+                        + a[row * 3 + 2] * b[6 + col];
+            }
+        }
+        return r;
+    }
+
+    private static double[] matTranspose(double[] a) {
+        return new double[]{a[0], a[3], a[6], a[1], a[4], a[7], a[2], a[5], a[8]};
+    }
+
+    private static double[] matVec(double[] m, double[] v) {
+        return new double[]{
+                m[0] * v[0] + m[1] * v[1] + m[2] * v[2],
+                m[3] * v[0] + m[4] * v[1] + m[5] * v[2],
+                m[6] * v[0] + m[7] * v[1] + m[8] * v[2]
+        };
     }
 
     private void pushPoseToGeyser(ArmorStand stand) {
