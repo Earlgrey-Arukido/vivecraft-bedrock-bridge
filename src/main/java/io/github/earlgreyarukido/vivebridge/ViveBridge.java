@@ -43,7 +43,7 @@ import java.util.Set;
 import java.util.UUID;
 
 /**
- * VivecraftBedrockBridge (v0.6.5)
+ * VivecraftBedrockBridge (v0.6.7)
  *
  * Vivecraft (Java VR) プレイヤーのポーズを Vivecraft Spigot Extension (VSE) の
  * メタデータ経由で読み取り、追従する防具立て（マネキン）に反映するプラグイン。
@@ -255,46 +255,36 @@ public class ViveBridge extends JavaPlugin implements Listener {
      * 面吸着脱出は角を斜めに回り込まないため近似差の出方が違い、
      * ハーネスが正確な SAT メトリクスで直接検証する。 */
     private static final double STRICT_EXPAND_INFLATE = 0.03;
-    /**
-     * v0.6.5: 近接ポーズ補正で、手首 (骨座標) が入力位置から動ける
-     * 累積変位の上限 (m、全ラウンド通算の原点基準)。v0.6.4 の厳密
-     * モードはパスごとに移動予算がリセットされ、実測キャプチャ2 で
-     * 手ターゲットが入力から 0.56m も移動してしまった (タッチ姿勢
-     * の破壊)。一方で、深い押し当てではターゲット自体が表面から
-     * 数 cm 内側にあり、前腕の半幅 (0.125m) を表面の外へ逃がす
-     * には 0.2m 級の移動が幾何学的に必要になる。0.28m はその
-     * 下限に余裕を持たせた値で、v0.6.4 の実効 0.60m とは
-     * 別物 (姿勢の書き換えにはならない範囲)。
-     * v0.6.6: 拘束条件はターゲット空間 (CLOSE_TARGET_TRAVEL_CAP) へ
-     * 移し、こちらは探索の暴走を防ぐ副次的な上限として残す。
-     */
-    private static final double CLOSE_HAND_TRAVEL_CAP = 0.16;
-    /**
-     * v0.6.6: 近接補正で、手ターゲット (dbgHand) が「生の入力手位置」
-     * から動ける上限 (m)。v0.6.5 の実測 (REC1/REC2・キャプチャ2/3)
-     * では補正が手を 0.26〜0.36m 引っ張り、貫通ゼロと引き換えに
-     * タッチ姿勢そのものを壊していた。本人の判断 (2026-12-09) は
-     * 「深い折り畳みでは貫通ゼロを優先し、手は最大で ~0.10m まで
-     * 浮いてよい」。補正は (1) 貫通ゼロ (ツイスト込み SAT)、
-     * (2) その中での最小変位、の辞書順で解き、変位はこの上限を
-     * 硬い制約とする。上限内で貫通ゼロに届かない場合は上限一杯で
-     * 最も貫通の小さい解を選ぶ。
-     */
-    private static final double CLOSE_TARGET_TRAVEL_CAP = 0.10;
-    /** v0.6.5: 近接ポーズ補正で、肘が入力位置から動ける累積変位の上限 (m)。 */
-    private static final double CLOSE_ELBOW_TRAVEL_CAP = 0.26;
+    // ------------------------------------------------------------------
+    // v0.6.7: 侵入禁止シェル (keep-out shell)。近接ポーズの補正思想を
+    // v0.6.6 までの「変位上限つき最適化 (辞書順ソルバー)」から
+    // 「硬いクランプ」へ差し替えた。本人の設計判断 (2026-12-10):
+    // このプロジェクトは統合版プレイヤーに動きを「見せる」ことが
+    // 目的で、見た目の綺麗さは位置の正確さに優先する。貫通は最適化
+    // で交渉するのではなく、胴体の周りに数値上の上限 (侵入禁止
+    // シェル) を置いて、腕がそこへ入ること自体を禁止する。
+    // シェル = 防具込み胴体ボックスを shellMargin だけ膨らませた
+    // もの。近接ポーズでは実効手ターゲットをシェル表面へ射影する
+    // (表面に沿った滑りは自由、総変位の上限は無い)。実手が胸を
+    // 押せば描画手は表面に止まって沿って動き、沈むことはない。
+    // ------------------------------------------------------------------
+    /** v0.6.7: config の keepout-shell-margin が無い場合の既定値 (m)。
+     * ハーネス (local-test/IkHarness.java) の SHELL 既定値と一致させる。
+     * 0.02 は描画上の数値誤差・防具の見かけの厚みを吸収しつつ、
+     * 「浮いている」とは見えない範囲に置いた。実機の感触で
+     * config から調整できる (リビルド不要)。 */
+    private static final double DEFAULT_KEEPOUT_SHELL_MARGIN = 0.02;
+    /** v0.6.7: シェルクランプの反復上限。MTV 射影は各反復で最悪の
+     * 重なりを単調に減らすため通常は数回で表面へ収束する。角部で
+     * 脱出軸が入れ替わるケースの往復に備えた上限で、上限まで
+     * 使っても収束しなければ反復中の最良姿勢 (シェル重なり最小、
+     * 次いで実ボックス重なり最小) を返す。 */
+    private static final int SHELL_CLAMP_MAX_ITERS = 40;
     /** v0.6.5: 近接補正の適用量が 1 更新で変化できる上限 (m)。
      * 補正の急な入り切りで前腕フレームが跳ぶのを防ぐ時間方向の
-     * スルーレート。保持ポーズでは数更新で完全な補正に収束する。 */
+     * スルーレート。保持ポーズでは数更新で完全な補正に収束する。
+     * v0.6.7 でもシェルクランプの適用側にそのまま使う。 */
     private static final double CLOSE_CORR_RATE = 0.035;
-    /**
-     * v0.6.5: 近接ポーズ補正で最深点の押し出しを肘へ配分する割合の
-     * 係数。近接ポーズでは手のタッチ位置が主役で、肘はほぼその場に
-     * 留まるのが解剖学的に正しい (v0.6.4 は t 配分のまま肘を引きずり、
-     * 肘が肩の高さまで上がった)。肘の配分を絞り、前腕の回転として
-     * 吸収させる。
-     */
-    private static final double CLOSE_ELBOW_SHARE = 0.35;
     /**
      * v0.6.5: 手ターゲットが胴体ボックスの側面・上面・前面からこの
      * 距離以内にあれば「体の側面に沿った近接」とみなす閾値 (m)。
@@ -380,6 +370,8 @@ public class ViveBridge extends JavaPlugin implements Listener {
         double dbgGrow;     // この解で使った torsoGrow (防具マージン)
         double[] dbgCtrlX;  // v0.6.4: ツイスト駆動に使ったコントローラ +X 軸 (体ローカル、無ければ null)
         boolean dbgElbowGated; // v0.6.6: 実肘入力が妥当性ゲートで棄却されたか
+        double dbgShellPen;    // v0.6.7: 近接解のシェルに対する重なり (<=0 で侵入なし)
+        double dbgShellRealPen; // v0.6.7: 近接解の実ボックスに対する重なり (<=0 で貫通なし)
     }
 
     @Override
@@ -1305,8 +1297,12 @@ public class ViveBridge extends JavaPlugin implements Listener {
                 && chestItem.getType() != org.bukkit.Material.AIR;
         double torsoGrow = chestWorn
                 ? Math.max(0.0, getConfig().getDouble("armor-torso-margin", 0.0625)) : 0.0;
+        // v0.6.7: 侵入禁止シェルのマージン。「浮き」の感触はここで
+        // 調整する (リビルド不要、/vivebridge reload で反映)
+        double shellMargin = Math.max(0.0, getConfig().getDouble(
+                "keepout-shell-margin", DEFAULT_KEEPOUT_SHELL_MARGIN));
         solveArmIk(h, e, sideSign, anchorOff, twistActive ? ctrlMat : null,
-                twistActive, twistOffsetDeg, torsoGrow, state);
+                twistActive, twistOffsetDeg, torsoGrow, shellMargin, state);
     }
 
     /** クォータニオン {w, x, y, z} から回転行列 (行優先 3x3) を作る。 */
@@ -1413,13 +1409,16 @@ public class ViveBridge extends JavaPlugin implements Listener {
      * 基準で評価する。ctrlMat はコントローラの実回転 (体ローカルな行優先
      * 3x3、列 = デバイス軸の像、無ければ null)、twistActive /
      * twistOffsetDeg は手首ツイスト連動の有効化と校正オフセット (度)。
-     * 結果は state.upperDeg / state.foreDeg へ度数で格納される。
+     * shellMargin は v0.6.7 の侵入禁止シェルのマージン (m、config の
+     * keepout-shell-margin)。結果は state.upperDeg / state.foreDeg へ
+     * 度数で格納される。
      * どんな入力でも NaN や例外を出さない (退化ケースはクランプと既定値で処理)。
      */
     private static void solveArmIk(double[] h, double[] elbowReal, double sideSign,
                                    double[] anchorOff, double[] ctrlMat,
                                    boolean twistActive, double twistOffsetDeg,
-                                   double torsoGrow, ArmIkState state) {
+                                   double torsoGrow, double shellMargin,
+                                   ArmIkState state) {
         // 描画アンカー (v0.6.3)。null の場合は v0.6.2 のモデルと一致する
         // 既定値 (x の 0.0725m 差のみ) を使う
         double[] anchor = anchorOff != null ? anchorOff
@@ -1531,6 +1530,45 @@ public class ViveBridge extends JavaPlugin implements Listener {
                 || sideProximity(hEff, anchor, sideSign, torsoGrow, flexDeg0)
                 || topBackCrossing(hEff, anchor, sideSign, torsoGrow, flexDeg0,
                         du, df, elbowPos, ctrlMat, twistActive, twistOffsetDeg, state);
+        boolean backstopM3 = h[2] >= -TORSO_BOX_HALF_Z
+                && elbowPos[2] < -(TORSO_BOX_HALF_Z + torsoGrow);
+        // v0.6.7 補強 (その2): 手ターゲットが胴体ボックスの前面側
+        // 半分のスラブ内 (z が中心面より前で前面より奥) かつボックスの
+        // y 範囲内にある押し当ても、プロキシの死角になる (実測:
+        // 肘を前に出したまま胸の右端から左へ手を滑らせる開始姿勢。
+        // 手は前面の横に外れているため frontProximity に入らず、
+        // 前腕が右前角を横切った)。顔の横 (y がボックス上面より上)
+        // や前面より手前 (z が前面より前) の手は含まない。
+        boolean backstopSlab = h[2] > 0.0
+                && h[2] <= TORSO_BOX_HALF_Z + torsoGrow
+                && h[1] >= -(TORSO_BOX_DOWN_FROM_PIVOT + TORSO_BOX_HALF_Y + torsoGrow)
+                && h[1] <= -TORSO_BOX_DOWN_FROM_PIVOT + TORSO_BOX_HALF_Y + torsoGrow;
+        if (!close && (backstopM3 || backstopSlab)) {
+            // v0.6.7 補強: 近接プロキシは手ターゲットの位置だけで
+            // 判定するため、「手は前面側にあるのに肘が背面より後ろ」
+            // という M3 型の姿勢では、描画セグメントが実際にシェルへ
+            // 重なっているのに近接扱いにならないケースがあった
+            // (実測: 胸の前で手を滑らせる開始姿勢。ポール IK の肘が
+            // 背後に解け、前腕が胴体の右前角を横切ってひねり込み
+            // SAT 0.10 の重なりを非近接経路が素通りした)。この署名
+            // (M3 ゲートと同じ条件) を持つ姿勢に限り、原姿勢の描画
+            // セグメント (ひねり込み) がシェルへ重なる場合は近接と
+            // して扱う。署名を持たない姿勢 (腕を下ろした姿勢や顔の
+            // 横の手など、モデル素の擦れが残る自然な姿勢) は従来と
+            // 完全に同じ経路を通る。
+            double[] trigCenter = {
+                    anchor[0] - sideSign * RENDER_PIVOT_OUT,
+                    anchor[1] - TORSO_BOX_DOWN_FROM_PIVOT, anchor[2]};
+            double[] trigHalf = {
+                    TORSO_BOX_HALF_X + torsoGrow, TORSO_BOX_HALF_Y + torsoGrow,
+                    TORSO_BOX_HALF_Z + torsoGrow};
+            double rawShellPen = shellPenetrations(elbowPos, hEff, anchor,
+                    trigCenter, trigHalf, shellMargin, ctrlMat,
+                    twistActive, twistOffsetDeg, state)[0];
+            if (rawShellPen > 0.0) {
+                close = true;
+            }
+        }
         if (close) {
             state.closeLatched = true;
         } else if (state.closeLatched) {
@@ -1573,250 +1611,36 @@ public class ViveBridge extends JavaPlugin implements Listener {
                 df = vecLen(restE) > 1.0e-9 ? vecNorm(restE) : du.clone();
             }
         }
-        // 近接補正の原点 (骨座標: 肘は上腕長の球面、手首は前腕長先)。
-        // 移動予算はこの原点からの変位で測り、2 パスで共有する
-        double[] closeOrgE = null;
-        double[] closeOrgW = null;
+        // v0.6.7: 近接ポーズの解は侵入禁止シェルへのクランプで決める。
+        // 原姿勢 (肘は pre-push 済み、手は楕円押し出し済み) に対して、
+        // 描画セグメントがシェルへ重なる場合だけ、重なりがなくなる
+        // まで姿勢をシェル表面へ射影する。v0.6.5/v0.6.6 の「変位
+        // 予算つき最適化 (辞書順ソルバー)」は廃止した: 深い押し当て
+        // では予算内で貫通ゼロに届かず、届かない分がそのまま実機の
+        // めり込みになっていた (本人の実機報告「全部直ってない」)。
+        // クランプには変位予算が無いため、保持ポーズでは必ず表面へ
+        // 収束する。射影は重なりの法線成分しか消さないので、表面に
+        // 沿った手の動き (滑り) はそのまま通る。
+        double[] rawElbow = elbowPos;
+        double[] rawHand = hEff;
+        double[] bestElbow = null;
+        double[] bestHand = null;
         if (close) {
-            double[] duB = vecLen(elbowPos) > 1.0e-9 ? vecNorm(elbowPos) : du;
-            closeOrgE = vecScale(duB, ARM_UPPER_LENGTH);
-            double[] restB = vecSub(hEff, elbowPos);
-            double[] dfB = vecLen(restB) > 1.0e-9 ? vecNorm(restB) : df;
-            closeOrgW = vecAdd(closeOrgE, vecScale(dfB, ARM_FOREARM_LENGTH));
-        }
-        if (close) {
-            // v0.6.5: 近接補正は (姿勢, フレーム) の固定点反復で解く。
-            // フレーム (前腕の断面の向き) は補正後の du/df の関数であり、
-            // 候補フレームの射影近似で解くと、補正で df が大きく回る
-            // 近接ポーズでは実フレームと最大 ~0.1m 分ずれて残留を生んだ。
-            // また、予算を使い切った姿勢から継続補正すると、移動球の
-            // 外向き成分を持つ脱出方向が二分探索で全て潰れて動けない。
-            // そこで各ラウンドは「原姿勢から・その時点の最良フレーム
-            // 知識で」解き直し、姿勢自身の実フレームで採点して最良を
-            // 残す。ラウンド 0 は v0.6.4 と同じ候補フレームで解く
-            double[] rawElbow = elbowPos;
-            double[] rawHand = hEff;
-            double segLenRaw = vecLen(vecSub(rawHand, rawElbow));
-            double[][] expR = frameSupportExpansion(du, df, state);
-            // v0.6.6 (M2): 判定フレームは「実際に出力される 1 組」
-            // (renderFrameAxes) のみ。v0.6.5 の候補フレーム群や
-            // ツイストなしフレームを同時に敵に回すと、描画されない
-            // 断面まで太って見え、押し出し同士が喧嘩して予算内で
-            // 解けなくなる (実測で確認)
-            double[][] frRaw = renderFrameAxes(du, df, ctrlMat,
-                    twistActive, twistOffsetDeg, state);
-            double[][] axes = new double[][]{frRaw[0], frRaw[1]};
-            double[] scoreCenter = {
+            double[] boxCenter = {
                     anchor[0] - sideSign * RENDER_PIVOT_OUT,
                     anchor[1] - TORSO_BOX_DOWN_FROM_PIVOT, anchor[2]};
-            double[] scoreHalf = {
+            double[] boxHalf = {
                     TORSO_BOX_HALF_X + torsoGrow, TORSO_BOX_HALF_Y + torsoGrow,
                     TORSO_BOX_HALF_Z + torsoGrow};
-            double[] bestElbow = null;
-            double[] bestHand = null;
-            double bestScore = Double.POSITIVE_INFINITY;
-            double bestDisp = Double.POSITIVE_INFINITY;
-            for (int round = 0; round < 3; round++) {
-                // 骨座標のセグメント (実際に描画される肘→手首) で解き、
-                // 結果の方向だけを入力セグメント長へ戻す。
-                // v0.6.6: 押し出し予算はターゲット空間 (生入力 h からの
-                // 変位 <= CLOSE_TARGET_TRAVEL_CAP) でも縛る
-                double[] duB = vecLen(rawElbow) > 1.0e-9 ? vecNorm(rawElbow) : du;
-                double[] eB = vecScale(duB, ARM_UPPER_LENGTH);
-                double[] restB = vecSub(rawHand, rawElbow);
-                double[] dfB = vecLen(restB) > 1.0e-9 ? vecNorm(restB) : df;
-                double[] wB = vecAdd(eB, vecScale(dfB, ARM_FOREARM_LENGTH));
-                double[][] res = correctCloseSegments(eB, wB, anchor, sideSign, torsoGrow,
-                        expR[0], expR[1], closeOrgE, closeOrgW, axes, h, segLenRaw);
-                // v0.6.6: 候補は方向空間の磨き (polishDirs) で作る。
-                // 採点そのものを目的関数にするため単調に改善し、
-                // 角接触で押し出しが往復するケースでも幾何学的な
-                // 到達下限へ寄せられる。開始点は複数用意する:
-                // 押し出し解・原姿勢・まっすぐ腕・肘上げ・肘前・
-                // 前更新の解 (温かい再開)
-                double[][] roundBest = null;
-                double roundBestScore = Double.POSITIVE_INFINITY;
-                double roundBestDisp = Double.POSITIVE_INFINITY;
-                if (res[2][0] > 0.5) {
-                    double[] duP = vecNorm(res[0]);
-                    double[] dfP0 = vecSub(res[1], res[0]);
-                    double[] dfP = vecLen(dfP0) > 1.0e-9 ? vecNorm(dfP0) : dfB;
-                    double[][] pol = polishDirs(duP, dfP, h, closeOrgE, segLenRaw,
-                            anchor, scoreCenter, scoreHalf, ctrlMat,
-                            twistActive, twistOffsetDeg, state);
-                    if (candBetter(pol[2][0], vecLen(vecSub(pol[1], h)),
-                            false, 0, 0)) {
-                        roundBest = pol;
-                        roundBestScore = pol[2][0];
-                        roundBestDisp = vecLen(vecSub(pol[1], h));
-                    }
-                }
-                if (round == 0) {
-                    double[][][] starts = new double[5][][];
-                    starts[0] = new double[][]{duB, dfB};
-                    int nStarts = 1;
-                    if (vecLen(rawHand) > 0.10) {
-                        // まっすぐ腕: 深く折れた姿勢では局所的な磨きが
-                        // 「折れの谷」を越えられない
-                        double[] duS = vecNorm(rawHand);
-                        double[] eS = vecScale(duS, ARM_UPPER_LENGTH);
-                        double[] restS = vecSub(rawHand, eS);
-                        double[] dfS = vecLen(restS) > 0.05 ? vecNorm(restS) : duS;
-                        starts[nStarts++] = new double[][]{duS, dfS};
-                    }
-                    double[] duU = vecAdd(duB, new double[]{0, 1, 0});
-                    if (vecLen(duU) > 0.2) {
-                        starts[nStarts++] = new double[][]{vecNorm(duU), dfB};
-                    }
-                    double[] duF = vecAdd(duB, new double[]{0, 0, 1});
-                    if (vecLen(duF) > 0.2) {
-                        starts[nStarts++] = new double[][]{vecNorm(duF), dfB};
-                    }
-                    if (state.prevCorrH != null && state.prevCorrE != null) {
-                        // 前更新の適用済み補正 (温かい再開): 保持
-                        // ポーズでは前回の解がほぼ最適なため、そこ
-                        // から磨くと最適化が更新をまたいで積み上がる
-                        double[] eW = vecAdd(rawElbow, state.prevCorrE);
-                        double[] tW = vecAdd(rawHand, state.prevCorrH);
-                        double[] restW = vecSub(tW, eW);
-                        if (vecLen(eW) > 1.0e-6 && vecLen(restW) > 0.05) {
-                            starts[nStarts++] = new double[][]{
-                                    vecNorm(eW), vecNorm(restW)};
-                        }
-                    }
-                    for (int si = 0; si < nStarts; si++) {
-                        double[][] pol = polishDirs(starts[si][0], starts[si][1],
-                                h, closeOrgE, segLenRaw,
-                                anchor, scoreCenter, scoreHalf, ctrlMat,
-                                twistActive, twistOffsetDeg, state);
-                        double dispP = vecLen(vecSub(pol[1], h));
-                        if (candBetter(pol[2][0], dispP, roundBest != null,
-                                roundBestScore, roundBestDisp)) {
-                            roundBest = pol;
-                            roundBestScore = pol[2][0];
-                            roundBestDisp = dispP;
-                        }
-                    }
-                }
-                if (roundBest == null) {
-                    // このフレーム知識では接触なし (ラウンド 0 なら
-                    // 補正自体が不要)。これまでの最良姿勢を残して終了
-                    break;
-                }
-                double[] elN = roundBest[0];
-                double[] haN = roundBest[1];
-                double score = roundBestScore;
-                double dispN = roundBestDisp;
-                double[] duN = vecNorm(elN);
-                double[] restN = vecSub(haN, elN);
-                double[] dfN = vecLen(restN) > 1.0e-9 ? vecNorm(restN) : dfB;
-                // 辞書順の選択: 貫通ゼロ (<= EPS) を最優先し、その中で
-                // 変位の小さい解を選ぶ。ゼロに届かない間は貫通の
-                // 小さい方を選ぶ
-                boolean better = bestElbow == null
-                        || (score <= SEGMENT_SURFACE_EPS
-                                && (bestScore > SEGMENT_SURFACE_EPS || dispN < bestDisp))
-                        || (score > SEGMENT_SURFACE_EPS && score < bestScore - 1.0e-9);
-                if (better) {
-                    bestScore = score;
-                    bestDisp = dispN;
-                    bestElbow = elN;
-                    bestHand = haN;
-                }
-                // 次ラウンドのフレーム知識を、この姿勢のものへ更新する
-                du = duN;
-                df = dfN;
-                expR = frameSupportExpansion(du, df, state);
-                double[][] frOwn = renderFrameAxes(du, df, ctrlMat,
-                        twistActive, twistOffsetDeg, state);
-                axes = new double[][]{frOwn[0], frOwn[1]};
-            }
-            if (bestElbow != null) {
-                // v0.6.6 (M1): 変位の最小化と上限の保証。最良解と原姿勢の
-                // ブレンド f を同じ採点で評価し直す:
-                // - 最良解が貫通ゼロなら、貫通ゼロを保てる最小の f を
-                //   二分探索する (ゼロが保てる範囲で最も手を動かさない)
-                // - 最良解が上限を超えている場合は、変位が上限に収まる
-                //   最大の f まで戻す (貫通はその範囲で最小になる点)
-                // 変位は生入力 h から測る (楕円押し出しで動いた分も含む)
-                double fUse = 1.0;
-                if (bestScore <= SEGMENT_SURFACE_EPS) {
-                    double[][] p0 = blendPose(rawElbow, bestElbow, rawHand, bestHand, 0.0);
-                    if (scorePoseSat(p0[0], p0[1], anchor, scoreCenter, scoreHalf,
-                            ctrlMat, twistActive, twistOffsetDeg, state)
-                            <= SEGMENT_SURFACE_EPS) {
-                        fUse = 0.0;
-                    } else {
-                        double lo = 0.0, hi = 1.0;
-                        for (int i = 0; i < 12; i++) {
-                            double mid = 0.5 * (lo + hi);
-                            double[][] pm = blendPose(rawElbow, bestElbow, rawHand, bestHand, mid);
-                            if (scorePoseSat(pm[0], pm[1], anchor, scoreCenter, scoreHalf,
-                                    ctrlMat, twistActive, twistOffsetDeg, state)
-                                    <= SEGMENT_SURFACE_EPS) {
-                                hi = mid;
-                            } else {
-                                lo = mid;
-                            }
-                        }
-                        fUse = hi;
-                        // 変位上限も硬い制約: ゼロ貫通を保てる f が
-                        // 上限を超える場合は上限側へ切り下げる
-                        double[][] pf0 = blendPose(rawElbow, bestElbow, rawHand, bestHand, fUse);
-                        if (vecLen(vecSub(pf0[1], h)) > CLOSE_TARGET_TRAVEL_CAP) {
-                            double lo2 = 0.0, hi2 = fUse;
-                            for (int i = 0; i < 12; i++) {
-                                double mid = 0.5 * (lo2 + hi2);
-                                double[][] pm = blendPose(rawElbow, bestElbow,
-                                        rawHand, bestHand, mid);
-                                if (vecLen(vecSub(pm[1], h)) <= CLOSE_TARGET_TRAVEL_CAP) {
-                                    lo2 = mid;
-                                } else {
-                                    hi2 = mid;
-                                }
-                            }
-                            fUse = lo2;
-                        }
-                    }
-                } else if (bestDisp > CLOSE_TARGET_TRAVEL_CAP) {
-                    double lo = 0.0, hi = 1.0;
-                    for (int i = 0; i < 12; i++) {
-                        double mid = 0.5 * (lo + hi);
-                        double[][] pm = blendPose(rawElbow, bestElbow, rawHand, bestHand, mid);
-                        if (vecLen(vecSub(pm[1], h)) <= CLOSE_TARGET_TRAVEL_CAP) {
-                            lo = mid;
-                        } else {
-                            hi = mid;
-                        }
-                    }
-                    fUse = lo;
-                }
-                if (fUse < 1.0) {
-                    double[][] pf = blendPose(rawElbow, bestElbow, rawHand, bestHand, fUse);
-                    double penF = scorePoseSat(pf[0], pf[1], anchor, scoreCenter, scoreHalf,
-                            ctrlMat, twistActive, twistOffsetDeg, state);
-                    // ブレンドで貫通が最良解より悪化する場合は最良解を
-                    // 優先する (貫通ゼロ優先の本人の判断)。ただし変位が
-                    // 上限を超えている場合は上限側を取る
-                    if (penF <= Math.max(bestScore, SEGMENT_SURFACE_EPS)
-                            || bestDisp > CLOSE_TARGET_TRAVEL_CAP) {
-                        bestElbow = pf[0];
-                        bestHand = pf[1];
-                    }
-                }
-                // 最終ガード: 補正後の採点が原姿勢より悪い場合は補正
-                // 自体を捨てる。モデル化しきれない残差があっても
-                // 「直す前より悪化」だけは絶対に避けるための関門
-                double[] rawT = genuineTarget(closeOrgE, rawHand, segLenRaw);
-                double rawScore = scorePoseSat(closeOrgE, rawT, anchor, scoreCenter,
-                        scoreHalf, ctrlMat, twistActive, twistOffsetDeg, state);
-                double finScore = scorePoseSat(bestElbow, bestHand, anchor, scoreCenter,
-                        scoreHalf, ctrlMat, twistActive, twistOffsetDeg, state);
-                if (finScore > rawScore + 1.0e-9) {
-                    bestElbow = null;
-                    bestHand = null;
-                }
-            }
+            double[][] clamped = clampPoseToShell(rawElbow, rawHand, anchor,
+                    boxCenter, boxHalf, shellMargin, ctrlMat,
+                    twistActive, twistOffsetDeg, state);
+            bestElbow = clamped[0];
+            bestHand = clamped[1];
+            state.dbgShellPen = clamped[2][0];
+            state.dbgShellRealPen = clamped[2][1];
+        }
+        if (close) {
             {
                 // v0.6.5: 補正の「適用量」を時間方向にスルー制限する。
                 // 近接経路へ入った直後や接触の急変で、解くべき補正が
@@ -1885,6 +1709,21 @@ public class ViveBridge extends JavaPlugin implements Listener {
                 du = vecNorm(elbowPos);
                 double[] rest = vecSub(hEff, elbowPos);
                 df = vecLen(rest) > 1.0e-9 ? vecNorm(rest) : du.clone();
+            }
+            // v0.6.7: ikdebug 用に、非近接解のシェル/実ボックス重なりも
+            // クランプと同じ物差しで記録しておく
+            {
+                double[] boxCenter = {
+                        anchor[0] - sideSign * RENDER_PIVOT_OUT,
+                        anchor[1] - TORSO_BOX_DOWN_FROM_PIVOT, anchor[2]};
+                double[] boxHalf = {
+                        TORSO_BOX_HALF_X + torsoGrow, TORSO_BOX_HALF_Y + torsoGrow,
+                        TORSO_BOX_HALF_Z + torsoGrow};
+                double[] pens = shellPenetrations(elbowPos, hEff, anchor,
+                        boxCenter, boxHalf, shellMargin, ctrlMat,
+                        twistActive, twistOffsetDeg, state);
+                state.dbgShellPen = pens[0];
+                state.dbgShellRealPen = pens[1];
             }
         }
 
@@ -2419,70 +2258,6 @@ public class ViveBridge extends JavaPlugin implements Listener {
     }
 
     /**
-     * v0.6.6: 骨セグメント (肘・手首) から、手ターゲット (入力
-     * セグメント長へ戻した位置) を復元する。呼び出し側の再マップと
-     * 同じ式で、ターゲット空間の変位予算 (CLOSE_TARGET_TRAVEL_CAP)
-     * はこの値で測る。
-     */
-    private static double[] impliedTarget(double[] elbow, double[] wrist, double segLen) {
-        double[] d = vecSub(wrist, elbow);
-        if (vecLen(d) < 1.0e-9) {
-            return elbow.clone();
-        }
-        return vecAdd(elbow, vecScale(vecNorm(d), segLen));
-    }
-
-    /**
-     * v0.6.5: 肘を esc 方向へ amt だけ押し、上腕長の球面へ再投影した
-     * 結果を返す。ただし原点 originE からの変位が CLOSE_ELBOW_TRAVEL_CAP
-     * を超える場合は、押し量を半減しながら収まる量まで落とす
-     * (射影後の変位で判定するため、球面再投影による上限超過が起きない)。
-     * 収まる押しが無ければ入力をそのまま返す。
-     * v0.6.6: 手ターゲット (現在の手首と組み合わせた impliedTarget) の
-     * 生入力からの変位も CLOSE_TARGET_TRAVEL_CAP で同時に縛る。
-     */
-    private static double[] pushElbowCapped(double[] elbow, double[] esc, double amt,
-                                            double[] originE, double[] hand,
-                                            double[] targetOrigin, double targetSegLen) {
-        double f = 1.0;
-        for (int k = 0; k < 6; k++) {
-            double[] cand = vecScale(vecNorm(vecAdd(elbow, vecScale(esc, amt * f))),
-                    ARM_UPPER_LENGTH);
-            if (vecLen(vecSub(cand, originE)) <= CLOSE_ELBOW_TRAVEL_CAP + 1.0e-9
-                    && vecLen(vecSub(impliedTarget(cand, hand, targetSegLen), targetOrigin))
-                            <= CLOSE_TARGET_TRAVEL_CAP + 1.0e-9) {
-                return cand;
-            }
-            f *= 0.5;
-        }
-        return elbow;
-    }
-
-    /**
-     * v0.6.5: 手首を esc 方向へ amt だけ押し、前腕長を保存した結果を
-     * 返す。原点 originW からの変位が CLOSE_HAND_TRAVEL_CAP を超える
-     * 場合は pushElbowCapped と同じく押し量を落とす (長さ保存の
-     * 再投影後の変位で判定する)。
-     * v0.6.6: 手ターゲットの生入力からの変位も同時に縛る。
-     */
-    private static double[] pushHandCapped(double[] elbow, double[] hand, double[] esc,
-                                           double amt, double[] originW,
-                                           double[] targetOrigin, double targetSegLen) {
-        double f = 1.0;
-        for (int k = 0; k < 6; k++) {
-            double[] cand = preserveForearmLength(elbow,
-                    vecAdd(hand, vecScale(esc, amt * f)), ARM_FOREARM_LENGTH);
-            if (vecLen(vecSub(cand, originW)) <= CLOSE_HAND_TRAVEL_CAP + 1.0e-9
-                    && vecLen(vecSub(impliedTarget(elbow, cand, targetSegLen), targetOrigin))
-                            <= CLOSE_TARGET_TRAVEL_CAP + 1.0e-9) {
-                return cand;
-            }
-            f *= 0.5;
-        }
-        return hand;
-    }
-
-    /**
      * v0.6.5: 点 p (肩原点の体ローカル) が胴体ボックス (防具込みの
      * 素のボックス) の内側にあれば、許可面 (前面 +z・両側面 ±x・
      * 上面 +y) のうち最も近い面から押し出した新しい配列を返す。
@@ -2591,20 +2366,6 @@ public class ViveBridge extends JavaPlugin implements Listener {
     }
 
     /**
-     * v0.6.5: 近接ポーズ用のセグメント接触評価。表面メトリクス
-     * (断面支持量で膨らませたボックスに対する深さ、許容
-     * SEGMENT_SURFACE_EPS) は v0.6.4 の厳密モードと同じだが、
-     * 脱出方向は 2 段構え版を使う。
-     * 戻り値: {基準超過量, 脱出方向 x/y/z, 最深点のパラメータ t}。
-     */
-    private static double[] segmentContactClose(double[] a, double[] b, double[] center,
-                                                double[] halfExp, double[] halfBase) {
-        double[] info = segmentBoxDeepestClose(a, b, center, halfExp, halfBase);
-        double excess = -info[0] - SEGMENT_SURFACE_EPS;
-        return new double[]{excess, info[1], info[2], info[3], info[4]};
-    }
-
-    /**
      * v0.6.5: セグメントプリズム (a→b、断面は xf/zf 方向に ±radius の
      * 正方形) と胴体ボックス (center, halfBase) の正確な重なりを
      * 分離軸判定 (SAT、15 軸) で評価する。戻り値:
@@ -2702,201 +2463,6 @@ public class ViveBridge extends JavaPlugin implements Listener {
             }
         }
         return worst;
-    }
-
-    /**
-     * v0.6.5: 近接補正の接触評価を 1 本にまとめたもの。
-     * 戻り値: {基準超過量, 脱出方向 x/y/z, 最深点のパラメータ t}。
-     * 超過量と脱出方向は、フレーム候補がある場合は正確な SAT
-     * (segmentSatContact、断面半径は前腕キューブの半幅で統一) から
-     * 取り、配分パラメータ t だけを膨張ボックス SDF の最深点から
-     * 借りる。SAT が「分離」を返した場合は SDF 側が超過を示して
-     * いても接触なしとする (真の形状は SAT が正しい。軸膨張は角部で
-     * 最大 ~0.1m 過大評価するため、SDF を主基準にすると予算内で
-     * 解けなくなる)。フレーム候補が無い場合のみ SDF 版に落とす。
-     * a / b は描画系 (アンカー加算済み) で渡す。
-     */
-    private static double[] closeContact(double[] a, double[] b, double[] center,
-                                         double[] halfExp, double[] halfBase,
-                                         double[][] frameAxes, double radius) {
-        double[] info = segmentBoxDeepestClose(a, b, center, halfExp, halfBase);
-        double t = info[4];
-        double[] sat = frameAxes != null
-                ? worstSatContact(a, b, frameAxes, center, halfBase, radius,
-                        new double[]{info[6] - center[0], info[7] - center[1], info[8] - center[2]})
-                : null;
-        if (sat != null) {
-            double excess = sat[0] - SEGMENT_SURFACE_EPS;
-            if (excess > 0.0) {
-                return new double[]{excess, sat[1], sat[2], sat[3], t};
-            }
-            return new double[]{Math.min(excess, -info[0] - SEGMENT_SURFACE_EPS),
-                    sat[1], sat[2], sat[3], t};
-        }
-        double excess = -info[0] - SEGMENT_SURFACE_EPS;
-        return new double[]{excess, info[1], info[2], info[3], t};
-    }
-
-    /**
-     * v0.6.5: 近接ポーズ (胸・肩への押し当て、体の側面に沿った腕上げ)
-     * 専用のセグメント補正。入力は骨座標のセグメント: 肘は上腕長の
-     * 球面上、手首は肘から前腕長先 — つまり実際に描画される腕その
-     * もの。v0.6.4 の厳密モードとの違いは 4 点:
-     * 1. 解くセグメントが描画セグメントと一致する (入力セグメント長
-     *    ではなく骨長で保存する)。呼び出し側は結果の方向だけを使い、
-     *    手ターゲットは入力セグメント長へ戻して返す。
-     * 2. 脱出方向は 2 段構え (pointBoxSdEscClose): 中心線が素の
-     *    ボックス内部を通る間は実手のある面 (前面・側面・上面) へ
-     *    まっすぐ逃がし、角同士の重なりだけなら勾配で斜めに逃がす。
-     *    背面・下面へは決して逃がさない。
-     * 3. 移動予算は原点 (補正前の骨セグメント) からの変位で測り、
-     *    手首 CLOSE_HAND_TRAVEL_CAP / 肘 CLOSE_ELBOW_TRAVEL_CAP を
-     *    2 パス合計の上限とする。押し出しは射影後の変位で二分探索
-     *    してから適用するため、上限は厳密に守られる。予算を使い
-     *    切ったら、残留があってもそこで止める (タッチの深さは
-     *    数 cm しかないため通常は余る。予算超過は「補正」ではなく
-     *    「姿勢の書き換え」になる)。
-     * 4. 最深点の押し出し配分は手首側を主とする (肘の取り分に
-     *    CLOSE_ELBOW_SHARE を掛ける)。近接ポーズでは肘はほぼ
-     *    その場に留まり、前腕の回転として吸収するのが解剖学的に
-     *    正しい。
-     * 膨張ボックスへの STRICT_EXPAND_INFLATE の上乗せはしない:
-     * ハーネスが正確な SAT メトリクスで直接検証する。
-     * 戻り値: {補正後の肘, 補正後の手首, {押し出し回数}}。
-     * 押し出し回数 0 の場合は入力と同値。
-     */
-    private static double[][] correctCloseSegments(double[] elbowIn, double[] handIn,
-                                                   double[] anchorOff, double sideSign,
-                                                   double grow,
-                                                   double[] expandF, double[] expandH,
-                                                   double[] originE, double[] originW,
-                                                   double[][] frameAxes,
-                                                   double[] targetOrigin, double targetSegLen) {
-        double[] elbow = elbowIn.clone();
-        double[] hand = handIn.clone();
-        double[] off = anchorOff;
-        double[] center = {
-                anchorOff[0] - sideSign * RENDER_PIVOT_OUT,
-                anchorOff[1] - TORSO_BOX_DOWN_FROM_PIVOT,
-                anchorOff[2]};
-        double[] halfF = {
-                TORSO_BOX_HALF_X + grow + expandF[0],
-                TORSO_BOX_HALF_Y + grow + expandF[1],
-                TORSO_BOX_HALF_Z + grow + expandF[2]};
-        double[] halfH = {
-                TORSO_BOX_HALF_X + grow + expandH[0],
-                TORSO_BOX_HALF_Y + grow + expandH[1],
-                TORSO_BOX_HALF_Z + grow + expandH[2]};
-        double[] halfBase = {
-                TORSO_BOX_HALF_X + grow, TORSO_BOX_HALF_Y + grow, TORSO_BOX_HALF_Z + grow};
-        int pushes = 0;
-        for (int iter = 0; iter < SEGMENT_PUSH_MAX_ITERS; iter++) {
-            double[] e = vecAdd(elbow, off);
-            double[] w = vecAdd(hand, off);
-            double[] dfNow = vecSub(hand, elbow);
-            dfNow = vecLen(dfNow) > 1.0e-9 ? vecNorm(dfNow) : new double[]{0, -1, 0};
-            double[] hend = vecAdd(w, vecScale(dfNow, HAND_SEGMENT_LENGTH));
-            double[] cf = closeContact(e, w, center, halfF, halfBase, frameAxes, ARM_SEGMENT_RADIUS);
-            double[] ch = closeContact(w, hend, center, halfH, halfBase, frameAxes, HAND_SEGMENT_RADIUS);
-            if (cf[0] <= 0.0 && ch[0] <= 0.0) {
-                break;
-            }
-            boolean moved;
-            if (cf[0] >= ch[0]) {
-                double[] esc = {cf[1], cf[2], cf[3]};
-                double t = cf[4];
-                double[] eNew = pushElbowCapped(elbow, esc,
-                        SEGMENT_PUSH_STEP * (1.0 - t) * CLOSE_ELBOW_SHARE, originE,
-                        hand, targetOrigin, targetSegLen);
-                double[] hNew = pushHandCapped(eNew, hand, esc,
-                        SEGMENT_PUSH_STEP * t, originW, targetOrigin, targetSegLen);
-                boolean handMoved = vecLen(vecSub(hNew, hand)) > 1.0e-9;
-                // 手首側の接触 (t >= 0.5) なのに手首が予算切れで動けない
-                // 場合、肘だけを動かしても接触は解けず、肘の位置だけが
-                // 壊れる (実測: 解析的仕上げが肘を肩の高さまで引き上げた)。
-                // その場合はここで打ち切る
-                if (!handMoved && t >= 0.5) {
-                    break;
-                }
-                moved = handMoved || vecLen(vecSub(eNew, elbow)) > 1.0e-9;
-                if (!moved) {
-                    break;
-                }
-                elbow = eNew;
-                hand = hNew;
-            } else {
-                double[] esc = {ch[1], ch[2], ch[3]};
-                double[] hNew = pushHandCapped(elbow, hand, esc, SEGMENT_PUSH_STEP,
-                        originW, targetOrigin, targetSegLen);
-                moved = vecLen(vecSub(hNew, hand)) > 1.0e-9;
-                hand = hNew;
-            }
-            if (!moved) {
-                break; // 移動予算を使い切った: これ以上は姿勢を壊すだけ
-            }
-            pushes++;
-        }
-        // 解析的仕上げ (correctArmSegments と同じ狙い): 刻み押し出しが
-        // 予算や反復上限で止まって残留がある場合、最深点の必要脱出量を
-        // 丸ごと適用する反復で保持ポーズを確実に収束させる。変位上限と
-        // 配分規則は刻み方式と同じ
-        for (int round = 0; round < 40; round++) {
-            double[] e = vecAdd(elbow, off);
-            double[] w = vecAdd(hand, off);
-            double[] dfNow = vecSub(hand, elbow);
-            dfNow = vecLen(dfNow) > 1.0e-9 ? vecNorm(dfNow) : new double[]{0, -1, 0};
-            double[] hend = vecAdd(w, vecScale(dfNow, HAND_SEGMENT_LENGTH));
-            double[] cf = closeContact(e, w, center, halfF, halfBase, frameAxes, ARM_SEGMENT_RADIUS);
-            double[] ch = closeContact(w, hend, center, halfH, halfBase, frameAxes, HAND_SEGMENT_RADIUS);
-            if (cf[0] <= 0.0 && ch[0] <= 0.0) {
-                break;
-            }
-            boolean moved;
-            if (cf[0] >= ch[0]) {
-                double need = cf[0];
-                double[] esc = {cf[1], cf[2], cf[3]};
-                double t = cf[4];
-                double[] eNew = pushElbowCapped(elbow, esc,
-                        need * (1.0 - t) * CLOSE_ELBOW_SHARE, originE,
-                        hand, targetOrigin, targetSegLen);
-                double[] hNew = pushHandCapped(eNew, hand, esc, need * t,
-                        originW, targetOrigin, targetSegLen);
-                boolean handMoved = vecLen(vecSub(hNew, hand)) > 1.0e-9;
-                if (!handMoved && t >= 0.5) {
-                    // 手首が予算切れで動けない場合でも、肘にまだ予算が
-                    // 残っていれば、手首を支点に前腕を回して角部の
-                    // 接触を逃がせる (v0.6.4 の暴走は SDF 勾配の
-                    // 上向き成分が原因で、SAT の MTV 方向 + 肘の
-                    // 変位上限の下では肘は表面に沿ってしか動けない)。
-                    // 肘の取り分は割引なしの幾何配分にする
-                    eNew = pushElbowCapped(elbow, esc, need * (1.0 - t), originE,
-                            hand, targetOrigin, targetSegLen);
-                    if (vecLen(vecSub(eNew, elbow)) <= 1.0e-9) {
-                        break; // 肘も予算切れ: ここまで
-                    }
-                    hNew = pushHandCapped(eNew, hand, esc, need * t,
-                            originW, targetOrigin, targetSegLen);
-                }
-                moved = handMoved || vecLen(vecSub(eNew, elbow)) > 1.0e-9;
-                if (!moved) {
-                    break;
-                }
-                elbow = eNew;
-                hand = hNew;
-            } else {
-                double need = ch[0];
-                double[] esc = {ch[1], ch[2], ch[3]};
-                double[] hNew = pushHandCapped(elbow, hand, esc, need,
-                        originW, targetOrigin, targetSegLen);
-                moved = vecLen(vecSub(hNew, hand)) > 1.0e-9;
-                hand = hNew;
-            }
-            if (!moved) {
-                break;
-            }
-            pushes++;
-        }
-        return new double[][]{elbow, hand, {pushes}};
     }
 
     /**
@@ -3253,24 +2819,21 @@ public class ViveBridge extends JavaPlugin implements Listener {
     }
 
     /**
-     * v0.6.6: (肘, 手ターゲット) の姿勢を、実際に出力される
-     * フレーム (renderFrameAxes の 1 組) の SAT で採点し、前腕・
-     * 手セグメントの最悪の重なり量を返す (分離していれば負)。
-     * 近接補正のラウンド採点と変位ブレンドの二分探索で共用する。
-     * center / half は描画系の胴体ボックス (アンカー加算済みの座標で
-     * 評価するため、肘・手首には anchor を加えて渡す)。
+     * v0.6.7: (肘, 手ターゲット) の姿勢が実際に描画するセグメントと
+     * フレーム軸を組み立てる。廃止した scorePoseSat (v0.6.6) と同じ
+     * 構成: du は肘方向、df は末尾の解剖学クランプ (屈曲 160 度) を
+     * 先読みした前腕方向、フレームは保持時に出力される 1 組
+     * (renderFrameAxes、ツイスト込み)。戻り値は描画系 (アンカー
+     * 加算済み) の {肘, 手首, 手先, フレームX, フレームZ}。
      */
-    private static double scorePoseSat(double[] elbowPos, double[] handTarget,
-                                       double[] anchor, double[] center, double[] half,
-                                       double[] ctrlMat, boolean twistActive,
-                                       double twistOffsetDeg, ArmIkState state) {
+    private static double[][] poseFrameSegments(double[] elbowPos, double[] handTarget,
+                                                double[] anchor, double[] ctrlMat,
+                                                boolean twistActive, double twistOffsetDeg,
+                                                ArmIkState state) {
         double[] duS = vecLen(elbowPos) > 1.0e-9 ? vecNorm(elbowPos) : new double[]{0, -1, 0};
         double[] elS = vecScale(duS, ARM_UPPER_LENGTH);
         double[] restS = vecSub(handTarget, elbowPos);
         double[] dfS = vecLen(restS) > 1.0e-9 ? vecNorm(restS) : duS;
-        // 末尾の解剖学クランプ (屈曲 160 度) を先読みする: クランプ
-        // される姿勢は df が再生成されて描画されるため、クランプ
-        // 前の df で採点すると実描画と食い違う
         double flexS = Math.toDegrees(Math.acos(clamp(vecDot(duS, dfS), -1.0, 1.0)));
         if (flexS > ELBOW_MAX_FLEX_DEG) {
             double[] rcS = vecCross(duS, dfS);
@@ -3282,78 +2845,271 @@ public class ViveBridge extends JavaPlugin implements Listener {
             dfS = rotateAboutAxis(duS, axisS, Math.toRadians(ELBOW_MAX_FLEX_DEG));
         }
         double[][] fr = renderFrameAxes(duS, dfS, ctrlMat, twistActive, twistOffsetDeg, state);
-        double[][] set = {fr[0], fr[1]};
         double[] eA = vecAdd(elS, anchor);
         double[] wA = vecAdd(vecAdd(elS, vecScale(dfS, ARM_FOREARM_LENGTH)), anchor);
         double[] hEndA = vecAdd(wA, vecScale(dfS, HAND_SEGMENT_LENGTH));
-        double[] sF = worstSatContact(eA, wA, set, center, half, ARM_SEGMENT_RADIUS, null);
-        double[] sH = worstSatContact(wA, hEndA, set, center, half, HAND_SEGMENT_RADIUS, null);
-        return Math.max(sF != null ? sF[0] : -1.0, sH != null ? sH[0] : -1.0);
+        return new double[][]{eA, wA, hEndA, fr[0], fr[1]};
     }
 
     /**
-     * v0.6.6: 原姿勢 (rawElbow, rawTarget) と補正解 (bestElbow,
-     * bestTarget) のブレンド f の姿勢を返す。肘は上腕長の球面へ
-     * 再投影する。f=0 が原姿勢、f=1 が補正解そのもの。
+     * v0.6.7: 姿勢の描画セグメントとボックス (center, half) の最悪の
+     * SAT 接触を返す。戻り値: {重なり量, 脱出方向 x/y/z, 区分
+     * (0=前腕 / 1=手), 最深点のパラメータ t (前腕のときのみ意味が
+     * ある)}。重なり量 <= 0 なら分離している (値は最も近い軸の
+     * 隙間の負値)。脱出方向はプリズム側をボックスから遠ざける
+     * 最小移動方向 (MTV)。判定はツイスト込みの描画フレームで行う
+     * (v0.6.6 の M2 を継承)。
      */
-    private static double[][] blendPose(double[] rawElbow, double[] bestElbow,
-                                        double[] rawTarget, double[] bestTarget, double f) {
-        double[] eF = vecScale(vecNorm(vecAdd(vecScale(rawElbow, 1.0 - f),
-                vecScale(bestElbow, f))), ARM_UPPER_LENGTH);
-        double[] tF = vecAdd(vecScale(rawTarget, 1.0 - f), vecScale(bestTarget, f));
-        return new double[][]{eF, tF};
-    }
-
-    /** 候補の辞書順比較: 貫通ゼロ (<= EPS) 優先、その中では変位小。 */
-    private static boolean candBetter(double score, double disp, boolean has,
-                                      double bestScore, double bestDisp) {
-        if (!has) {
-            return true;
-        }
-        if (score <= SEGMENT_SURFACE_EPS) {
-            return bestScore > SEGMENT_SURFACE_EPS || disp < bestDisp;
-        }
-        return score < bestScore - 1.0e-9;
-    }
-
-    /**
-     * v0.6.6: 方向空間での直接磨き (パターン探索)。姿勢を
-     * (du, df) の 2 方向で表し、採点 (scorePoseSat) そのものを
-     * 目的関数として単調に改善する。T = E + df * segLen で常に
-     * 「本物のペア」になるため、ターゲット変位の意味が崩れない
-     * (ペアの距離が崩れると df が暴れ、描画される手先が大きく
-     * 飛ぶ。実測で 0.52m 飛んだ)。押し出し型の補正は角接触で
-     * 脱出方向が反転して往復し予算内で止まることがある (実測:
-     * 104 回押して正味 0.01m) が、こちらは採点が下がる手しか
-     * 採用しないため開始姿勢より悪くはならず、到達可能な下限へ
-     * 寄せられる。制約は受け入れ条件そのもの: 手ターゲットは
-     * 生入力から CLOSE_TARGET_TRAVEL_CAP 以内、肘は原点から
-     * CLOSE_ELBOW_TRAVEL_CAP 以内 (どちらも「超過を増やさない」
-     * 形で強制し、上限の外から始めた候補も改善方向へ動ける)。
-     * 貫通ゼロに届いた後は、ゼロを保ったまま変位を減らす。
-     * 戻り値: {肘, 手ターゲット, {採点}}。
-     */
-    private static double[][] polishDirs(double[] duStart, double[] dfStart,
-                                         double[] rawTarget, double[] elbowOrigin,
-                                         double segLen,
+    private static double[] shellContact(double[] elbowPos, double[] handTarget,
                                          double[] anchor, double[] center, double[] half,
                                          double[] ctrlMat, boolean twistActive,
                                          double twistOffsetDeg, ArmIkState state) {
-        double[] du = vecNorm(duStart);
-        double[] df = vecNorm(dfStart);
-        double[] e = vecScale(du, ARM_UPPER_LENGTH);
-        double[] t = vecAdd(e, vecScale(df, segLen));
-        double cur = scorePoseSat(e, t, anchor, center, half,
+        double[][] seg = poseFrameSegments(elbowPos, handTarget, anchor,
                 ctrlMat, twistActive, twistOffsetDeg, state);
-        double[] steps = {0.04, 0.02, 0.01, 0.005, 0.0025};
+        double[][] set = {seg[3], seg[4]};
+        double[] midF = vecScale(vecAdd(seg[0], seg[1]), 0.5);
+        double[] midH = vecScale(vecAdd(seg[1], seg[2]), 0.5);
+        double[] cF = worstSatContact(seg[0], seg[1], set, center, half,
+                ARM_SEGMENT_RADIUS, vecSub(midF, center));
+        double[] cH = worstSatContact(seg[1], seg[2], set, center, half,
+                HAND_SEGMENT_RADIUS, vecSub(midH, center));
+        double penF = cF != null ? cF[0] : -1.0;
+        double penH = cH != null ? cH[0] : -1.0;
+        if (penF >= penH) {
+            // 前腕側が最悪: 最深点のパラメータ t をボックス SDF で取る
+            // (押し出しの配分に使う。SAT の重なり量が主基準なのは
+            // closeContact 時代と同じ方針)
+            double t = 0.5;
+            double best = Double.NEGATIVE_INFINITY;
+            for (int i = 0; i < SEGMENT_SAMPLES; i++) {
+                double tt = (double) i / (SEGMENT_SAMPLES - 1);
+                double[] p = vecAdd(vecScale(seg[0], 1.0 - tt), vecScale(seg[1], tt));
+                double d = -pointBoxSdEsc(p, center, half)[0];
+                if (d > best) {
+                    best = d;
+                    t = tt;
+                }
+            }
+            return new double[]{penF, cF[1], cF[2], cF[3], 0.0, t};
+        }
+        return new double[]{penH, cH[1], cH[2], cH[3], 1.0, 0.0};
+    }
+
+    /**
+     * v0.6.7: 姿勢の (シェル重なり, 実ボックス重なり) を返す。
+     * どちらも描画セグメントのツイスト込み SAT で測り、<= 0 なら
+     * 侵入なし。シェルは実ボックス (防具込み) を shellMargin だけ
+     * 膨らませたもの。
+     */
+    private static double[] shellPenetrations(double[] elbowPos, double[] handTarget,
+                                              double[] anchor, double[] center, double[] half,
+                                              double shellMargin, double[] ctrlMat,
+                                              boolean twistActive, double twistOffsetDeg,
+                                              ArmIkState state) {
+        double[] halfShell = {half[0] + shellMargin, half[1] + shellMargin,
+                half[2] + shellMargin};
+        double penShell = shellContact(elbowPos, handTarget, anchor, center, halfShell,
+                ctrlMat, twistActive, twistOffsetDeg, state)[0];
+        double penReal = shellContact(elbowPos, handTarget, anchor, center, half,
+                ctrlMat, twistActive, twistOffsetDeg, state)[0];
+        return new double[]{penShell, penReal};
+    }
+
+    /**
+     * v0.6.7: 近接ポーズの侵入禁止シェルクランプ。原姿勢 (肘, 手
+     * ターゲット) を受け、描画セグメントがシェル (実ボックス +
+     * shellMargin) へ重なる間、最小移動ベクトル (SAT の MTV) で
+     * 姿勢を表面へ射影し続ける。最適化ではない: 目的関数はなく、
+     * 制約は「シェルへ入らない」の 1 つだけ。変位の上限も無い
+     * (本人の判断 2026-12-10: 見た目優先。貫通は交渉ではなく
+     * 数値上の上限で禁止する)。
+     * - 前腕が最悪の間は、最深点のパラメータ t で肘と手へ配分する
+     *   (肘は (1-t) 側、手は全量: 手先は肘の移動でも動くため、
+     *   最深点の不足を防ぐ)。
+     * - 手セグメントが最悪の間は手ターゲットだけを射影する。
+     * - 射影は重なりの法線成分しか消さないため、表面に沿った動き
+     *   は減衰しない (実手が胸の表面を滑れば描画手も表面を滑る)。
+     * 反復は SHELL_CLAMP_MAX_ITERS まで。収束しなければ反復中の
+     * 最良姿勢 (シェル重なり最小、同点なら実ボックス重なり最小、
+     * 次いで原姿勢からの変位最小) を返すため、原姿勢より悪化する
+     * ことはない。戻り値: {肘, 手ターゲット, {シェル重なり, 実重なり}}。
+     */
+    private static double[][] clampPoseToShell(double[] elbowIn, double[] targetIn,
+                                               double[] anchor, double[] center, double[] half,
+                                               double shellMargin, double[] ctrlMat,
+                                               boolean twistActive, double twistOffsetDeg,
+                                               ArmIkState state) {
+        double[] halfShell = {half[0] + shellMargin, half[1] + shellMargin,
+                half[2] + shellMargin};
+        // 姿勢モデルが読むのは肘の「方向」と手の「肘からの方向」だけ
+        // なので、射影は球面上の回転として適用する: 肘は上腕長の
+        // 球面へ、手は入力セグメント長を保って再射影する。並進の
+        // まま動かすと動径成分が無駄に蓄積し、姿勢が変わらないのに
+        // 変位だけが膨らむ (初版で実測 1.05m)。
+        double segLenIn = vecLen(vecSub(targetIn, elbowIn));
+        double[] e = vecLen(elbowIn) > 1.0e-9
+                ? vecScale(vecNorm(elbowIn), ARM_UPPER_LENGTH) : elbowIn.clone();
+        double[] t = targetIn.clone();
+        double[] bestE = e.clone();
+        double[] bestT = t.clone();
+        double[] bestPens = shellPenetrations(e, t, anchor, center, half, shellMargin,
+                ctrlMat, twistActive, twistOffsetDeg, state);
+        double bestDisp = 0.0;
+        for (int iter = 0; iter < SHELL_CLAMP_MAX_ITERS; iter++) {
+            double[] c = shellContact(e, t, anchor, center, halfShell,
+                    ctrlMat, twistActive, twistOffsetDeg, state);
+            if (c[0] <= 0.0) {
+                break;
+            }
+            double pen = c[0];
+            double[] esc = {c[1], c[2], c[3]};
+            if (c[4] < 0.5) {
+                // 前腕: 肘を (1-t) 側へ回し、手は肘の移動へ追従した
+                // うえで t 側の分を担う
+                double tt = c[5];
+                double[] dE = vecScale(esc, pen * (1.0 - tt));
+                double[] eNew = vecAdd(e, dE);
+                if (vecLen(eNew) > 1.0e-9) {
+                    eNew = vecScale(vecNorm(eNew), ARM_UPPER_LENGTH);
+                }
+                double[] tNew = vecAdd(vecAdd(t, dE), vecScale(esc, pen * tt));
+                double[] rest = vecSub(tNew, eNew);
+                if (vecLen(rest) > 1.0e-9 && segLenIn > 1.0e-9) {
+                    tNew = vecAdd(eNew, vecScale(vecNorm(rest), segLenIn));
+                }
+                e = eNew;
+                t = tNew;
+            } else {
+                // 手: 手ターゲットだけを回す (セグメント長は保存)
+                double[] tNew = vecAdd(t, vecScale(esc, pen));
+                double[] rest = vecSub(tNew, e);
+                if (vecLen(rest) > 1.0e-9 && segLenIn > 1.0e-9) {
+                    tNew = vecAdd(e, vecScale(vecNorm(rest), segLenIn));
+                }
+                t = tNew;
+            }
+            double[] pens = shellPenetrations(e, t, anchor, center, half, shellMargin,
+                    ctrlMat, twistActive, twistOffsetDeg, state);
+            double disp = vecLen(vecSub(t, targetIn)) + vecLen(vecSub(e, elbowIn));
+            // 最良の定義は「違反量」基準: シェルの違反 max(pen, 0) を
+            // 最小化し、同点なら実ボックスの違反、次いで隙間
+            // (分離している場合は表面へ近い方)、最後に変位。
+            // pen そのものを小さい順にすると、分離した姿勢同士で
+            // 「表面から最も遠い姿勢」が勝ってしまう
+            double vS = Math.max(pens[0], 0.0), bvS = Math.max(bestPens[0], 0.0);
+            double vR = Math.max(pens[1], 0.0), bvR = Math.max(bestPens[1], 0.0);
+            boolean better = vS < bvS - 1.0e-9
+                    || (Math.abs(vS - bvS) <= 1.0e-9
+                            && (vR < bvR - 1.0e-9
+                                    || (Math.abs(vR - bvR) <= 1.0e-9
+                                            && (pens[0] > bestPens[0] + 1.0e-9
+                                                    || (Math.abs(pens[0] - bestPens[0]) <= 1.0e-9
+                                                            && disp < bestDisp)))));
+            if (better) {
+                bestPens = pens;
+                bestDisp = disp;
+                bestE = e.clone();
+                bestT = t.clone();
+            }
+            if (pens[0] <= 0.0) {
+                break;
+            }
+        }
+        if (bestPens[0] <= 0.0 && bestDisp > 1.0e-9) {
+            // 表面への「着地」: MTV 射影は 1 回の移動で表面を通り
+            // 過ぎることがある (フレームが姿勢で回るため)。クリア
+            // した姿勢から原姿勢へ向けて補正を二分探索で戻し、
+            // シェルを割らない最小の補正 = 表面に接する姿勢を取る。
+            // これがクランプの「手が表面に止まる」挙動そのもの。
+            double[] rawE = vecLen(elbowIn) > 1.0e-9
+                    ? vecScale(vecNorm(elbowIn), ARM_UPPER_LENGTH) : elbowIn.clone();
+            double lo = 0.0, hi = 1.0;
+            for (int i = 0; i < 12; i++) {
+                double mid = 0.5 * (lo + hi);
+                double[] eM = vecAdd(rawE, vecScale(vecSub(bestE, rawE), mid));
+                if (vecLen(eM) > 1.0e-9) {
+                    eM = vecScale(vecNorm(eM), ARM_UPPER_LENGTH);
+                }
+                double[] tM = vecAdd(targetIn, vecScale(vecSub(bestT, targetIn), mid));
+                double[] restM = vecSub(tM, eM);
+                if (vecLen(restM) > 1.0e-9 && segLenIn > 1.0e-9) {
+                    tM = vecAdd(eM, vecScale(vecNorm(restM), segLenIn));
+                }
+                double penM = shellContact(eM, tM, anchor, center, halfShell,
+                        ctrlMat, twistActive, twistOffsetDeg, state)[0];
+                if (penM <= 0.0) {
+                    hi = mid;
+                } else {
+                    lo = mid;
+                }
+            }
+            double[] eF = vecAdd(rawE, vecScale(vecSub(bestE, rawE), hi));
+            if (vecLen(eF) > 1.0e-9) {
+                eF = vecScale(vecNorm(eF), ARM_UPPER_LENGTH);
+            }
+            double[] tF = vecAdd(targetIn, vecScale(vecSub(bestT, targetIn), hi));
+            double[] restF = vecSub(tF, eF);
+            if (vecLen(restF) > 1.0e-9 && segLenIn > 1.0e-9) {
+                tF = vecAdd(eF, vecScale(vecNorm(restF), segLenIn));
+            }
+            double[] pensF = shellPenetrations(eF, tF, anchor, center, half, shellMargin,
+                    ctrlMat, twistActive, twistOffsetDeg, state);
+            if (pensF[0] <= 0.0) {
+                bestE = eF;
+                bestT = tF;
+                bestPens = pensF;
+            }
+        }
+        if (bestPens[0] <= 0.0) {
+            // 表面への吸着 (最近点射影の仕上げ): MTV 射影は到達した
+            // 面の場所が経路依存で、押した場所と違う面に着地する
+            // ことがある (実測 cap2: 左胸へのタッチが中央前面に
+            // 着地)。クリアした姿勢から出発し、「シェルを割らない」
+            // 候補だけを採用しながら原姿勢へ引き戻すことで、表面に
+            // 沿って押した場所の近くへ滑り着ける。制約 (侵入禁止)
+            // は全ステップで硬く保たれるため、これは最適化では
+            // なく射影の最近点化である。
+            double[][] settled = settleToShellSurface(bestE, bestT, targetIn, segLenIn,
+                    anchor, center, halfShell, ctrlMat, twistActive, twistOffsetDeg, state);
+            double[] pensS = shellPenetrations(settled[0], settled[1], anchor, center,
+                    half, shellMargin, ctrlMat, twistActive, twistOffsetDeg, state);
+            if (pensS[0] <= 0.0) {
+                bestE = settled[0];
+                bestT = settled[1];
+                bestPens = pensS;
+            }
+        }
+        return new double[][]{bestE, bestT, bestPens};
+    }
+
+    /**
+     * v0.6.7: シェルをクリアした姿勢 (肘, 手ターゲット) を、シェル
+     * 侵入禁止を保ったまま原ターゲットへ可能な限り引き戻す
+     * (パターン探索)。候補は (du, df) の小回転で作り、シェル重なり
+     * <= 0 かつ手ターゲットの変位が減る場合だけ採用する。開始姿勢
+     * がクリアしていることが前提で、戻り値も常にクリアしている
+     * (悪化する手は採用しない)。手ターゲットは肘 + df * segLen の
+     * 本物ペアとして保つ。
+     */
+    private static double[][] settleToShellSurface(double[] elbowIn, double[] targetIn,
+                                                   double[] rawTarget, double segLen,
+                                                   double[] anchor, double[] center,
+                                                   double[] halfShell, double[] ctrlMat,
+                                                   boolean twistActive, double twistOffsetDeg,
+                                                   ArmIkState state) {
+        double[] du = vecLen(elbowIn) > 1.0e-9 ? vecNorm(elbowIn) : new double[]{0, -1, 0};
+        double[] e = vecScale(du, ARM_UPPER_LENGTH);
+        double[] rest0 = vecSub(targetIn, elbowIn);
+        double[] df = vecLen(rest0) > 1.0e-9 ? vecNorm(rest0) : du.clone();
+        double[] t = vecAdd(e, vecScale(df, segLen));
+        double disp = vecLen(vecSub(t, rawTarget));
         double[][] worldAxes = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
+        double[] steps = {0.05, 0.025, 0.0125, 0.006};
         for (double step : steps) {
             boolean improved = true;
             int guard = 0;
-            while (improved && guard++ < 40) {
+            while (improved && guard++ < 30) {
                 improved = false;
-                double dispCur = vecLen(vecSub(t, rawTarget));
-                double excessCur = vecLen(vecSub(e, elbowOrigin));
                 // df の回転 (手ターゲットは肘中心の球面上を動く)
                 for (double[] axv : worldAxes) {
                     for (int sgn = -1; sgn <= 1; sgn += 2) {
@@ -3361,70 +3117,46 @@ public class ViveBridge extends JavaPlugin implements Listener {
                                 sgn * step / ARM_FOREARM_LENGTH));
                         double[] tn = vecAdd(e, vecScale(fn, segLen));
                         double dispN = vecLen(vecSub(tn, rawTarget));
-                        if (dispN > CLOSE_TARGET_TRAVEL_CAP + 1.0e-9
-                                && dispN > dispCur + 1.0e-9) {
+                        if (dispN >= disp - 1.0e-6) {
                             continue;
                         }
-                        double sc = scorePoseSat(e, tn, anchor, center, half,
-                                ctrlMat, twistActive, twistOffsetDeg, state);
-                        boolean accept = cur > SEGMENT_SURFACE_EPS
-                                ? sc < cur - 1.0e-5
-                                : sc <= SEGMENT_SURFACE_EPS && dispN < dispCur - 1.0e-6;
-                        if (accept) {
+                        double pen = shellContact(e, tn, anchor, center, halfShell,
+                                ctrlMat, twistActive, twistOffsetDeg, state)[0];
+                        if (pen <= 0.0) {
                             df = fn;
                             t = tn;
-                            dispCur = dispN;
-                            cur = sc;
+                            disp = dispN;
                             improved = true;
                         }
                     }
                 }
-                // du の回転 (肘は上腕球面上を動く)
+                // du の回転 (肘は上腕球面上を動き、手は df を保って追従)
                 for (double[] axv : worldAxes) {
                     for (int sgn = -1; sgn <= 1; sgn += 2) {
                         double[] dn = vecNorm(rotateAboutAxis(du, axv,
                                 sgn * step / ARM_UPPER_LENGTH));
                         double[] en = vecScale(dn, ARM_UPPER_LENGTH);
-                        double excess = vecLen(vecSub(en, elbowOrigin));
-                        if (excess > CLOSE_ELBOW_TRAVEL_CAP + 1.0e-9
-                                && excess > excessCur + 1.0e-9) {
-                            continue;
-                        }
                         double[] tn = vecAdd(en, vecScale(df, segLen));
                         double dispN = vecLen(vecSub(tn, rawTarget));
-                        if (dispN > CLOSE_TARGET_TRAVEL_CAP + 1.0e-9
-                                && dispN > dispCur + 1.0e-9) {
+                        if (dispN >= disp - 1.0e-6) {
                             continue;
                         }
-                        double sc = scorePoseSat(en, tn, anchor, center, half,
-                                ctrlMat, twistActive, twistOffsetDeg, state);
-                        boolean accept = cur > SEGMENT_SURFACE_EPS
-                                ? sc < cur - 1.0e-5
-                                : sc <= SEGMENT_SURFACE_EPS && dispN < dispCur - 1.0e-6;
-                        if (accept) {
+                        double pen = shellContact(en, tn, anchor, center, halfShell,
+                                ctrlMat, twistActive, twistOffsetDeg, state)[0];
+                        if (pen <= 0.0) {
                             du = dn;
                             e = en;
                             t = tn;
-                            dispCur = dispN;
-                            excessCur = excess;
-                            cur = sc;
+                            disp = dispN;
                             improved = true;
                         }
                     }
                 }
             }
         }
-        return new double[][]{e, t, {cur}};
+        return new double[][]{e, t};
     }
 
-    /** (肘, ターゲット) を |T − E| = segLen の本物ペアへ射影する。 */
-    private static double[] genuineTarget(double[] elbow, double[] target, double segLen) {
-        double[] rest = vecSub(target, elbow);
-        if (vecLen(rest) < 1.0e-9) {
-            return target.clone();
-        }
-        return vecAdd(elbow, vecScale(vecNorm(rest), segLen));
-    }
 
     /**
      * 静止方向 (0,-1,0) を d へ向ける骨回転行列 (行優先 3x3)。
