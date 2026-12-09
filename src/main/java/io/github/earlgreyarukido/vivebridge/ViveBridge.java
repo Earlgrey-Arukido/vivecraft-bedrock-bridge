@@ -43,7 +43,7 @@ import java.util.Set;
 import java.util.UUID;
 
 /**
- * VivecraftBedrockBridge (v0.6.1)
+ * VivecraftBedrockBridge (v0.6.2)
  *
  * Vivecraft (Java VR) プレイヤーのポーズを Vivecraft Spigot Extension (VSE) の
  * メタデータ経由で読み取り、追従する防具立て（マネキン）に反映するプラグイン。
@@ -171,6 +171,42 @@ public class ViveBridge extends JavaPlugin implements Listener {
     private static final double TORSO_RADIUS_X = 0.22;
     private static final double TORSO_RADIUS_Y = 0.40;
     private static final double TORSO_RADIUS_Z = 0.155;
+
+    // ------------------------------------------------------------------
+    // v0.6.2: 描画セグメント (前腕カプセル + 手ボリューム) と胴体ボックスの
+    // 干渉解消の定数。胴体ボックスはパックのジオメトリの実寸そのもの:
+    // body キューブ x ±4px = ±0.25m / y 12〜24px (肩ピボット y=22px 基準で
+    // 中心 -0.25m、半高 0.375m) / z ±2px = ±0.125m。中心の x はプラグインの
+    // 肩推定 (頭中心から ±0.24m) を原点とするため -sideSign・0.24。
+    // 描画される腕セグメントの位置は、ジオメトリの腕ピボット (|x| = 5px =
+    // 0.3125m) がプラグインの肩推定 (0.24m) より 0.0725m 外側にある分だけ
+    // ずれる。腕キューブは 4px 幅 (半径 0.125m)。モデル自体、腕の内面が
+    // 胴体側面へ 1px = 0.0625m 沈むのが素の重なり (フラッシュ) であり、
+    // 押し出しの目標は「めり込みがこの素の重なり以下」になること。
+    // ------------------------------------------------------------------
+    private static final double TORSO_BOX_CENTER_IN = 0.24;
+    private static final double TORSO_BOX_CENTER_DOWN = 0.25;
+    private static final double TORSO_BOX_HALF_X = 0.25;
+    private static final double TORSO_BOX_HALF_Y = 0.375;
+    private static final double TORSO_BOX_HALF_Z = 0.125;
+    /** 描画ピボットとプラグイン肩推定の外側オフセット (5px - 3.84px = 1.16px)。 */
+    private static final double RENDER_PIVOT_OUT = 0.0725;
+    /** 前腕カプセルの半径 (腕キューブ 4px 幅の半分)。 */
+    private static final double ARM_SEGMENT_RADIUS = 0.125;
+    /** 手ボリューム (手首から前腕方向へ伸ばすカプセル) の半径と長さ。 */
+    private static final double HAND_SEGMENT_RADIUS = 0.10;
+    private static final double HAND_SEGMENT_LENGTH = 0.12;
+    /** モデル素の重なり (1px) を上限とする、許容するカプセルのめり込み量。 */
+    private static final double TORSO_FLUSH_PENETRATION = 0.0625;
+    /** セグメント押し出しの 1 回の移動量と反復上限、累積移動量の上限。
+     * 累積上限は「経路長」基準: 反対側の胸タッチでは脱出方向が +z と +x に
+     * 入れ替わりながら肘が表面を回り込むため、正味の変位 (~0.2m) より
+     * 経路が長くなる。暴走防止の安全弁として正味変位の倍程度に置く。 */
+    private static final double SEGMENT_PUSH_STEP = 0.02;
+    private static final int SEGMENT_PUSH_MAX_ITERS = 64;
+    private static final double SEGMENT_PUSH_MAX_TRAVEL = 0.50;
+    /** セグメント-ボックス距離のサンプル数 (最深点の特定用)。 */
+    private static final int SEGMENT_SAMPLES = 24;
 
     /** Stage 3 (S3-1): 1本の腕の IK 状態。角度は度 (Euler XYZ の並びで格納)。 */
     private static final class ArmIkState {
@@ -827,6 +863,22 @@ public class ViveBridge extends JavaPlugin implements Listener {
     //     状態では純粋なヒンジ回転 (Euler X ≈ -屈曲角) になる。
     //     ツイストを手の向き (.rot) から決めない方針は v0.5.1/v0.6.0
     //     から不変 (軸対応が未検証のため)。
+    //
+    // v0.6.2 の変更 (v0.6.1 の実地フィードバック対応):
+    // (1) 「一度反転すると戻らない」: v0.6.1 の法線寄せは目標の符号を
+    //     現在のフレームに近い側から選んでいたため、平行輸送の蓄積等で
+    //     一度反転すると目標自体が反転側に付いて固定された。目標を
+    //     foldDir (前腕の折れる側 = IK ではポール側、FBT では実肘側) から
+    //     cross(foldDir, du) と一意に決める解剖学アンカーへ変更し、
+    //     フレームに自己修正性を持たせた (詳細は solveArmIk 内のコメント)。
+    //     初期化も同じアンカーで行う。
+    // (2) 「前腕ごと体に埋まる」: v0.6.1 の押し出しは手・肘の「点」と
+    //     楕円体だけを見ていたため、点を結ぶ前腕セグメント (太さのある
+    //     描画体積) が胴体を横切るケースを防げなかった。描画系の位置で
+    //     前腕カプセルと手ボリュームをパック実寸の胴体ボックスと突き
+    //     合わせ、めり込みがモデル素の重なり (1px) を超える場合だけ
+    //     肘と手ターゲットを脱出方向へ押し出す段を追加した
+    //     (correctArmSegments)。楕円体の点押し出しは従来どおり併用する。
     // ------------------------------------------------------------------
 
     /** マネキン (防具立て) のオーナー UUID を逆引きする。見つからなければ null。 */
@@ -868,10 +920,12 @@ public class ViveBridge extends JavaPlugin implements Listener {
         double[] hEff = pushOutOfTorso(h, sideSign);
         double[] du; // 上腕方向 (肩 -> 肘)
         double[] df; // 前腕方向 (肘 -> 手)
+        double[] elbowPos; // 肘位置 (肩原点、体ローカル)。v0.6.2 のセグメント補正で使う
         if (elbowReal != null && vecLen(elbowReal) > 1.0e-6
                 && vecLen(vecSub(h, elbowReal)) > 1.0e-6) {
             // FBT: 実肘データを優先 (同設計の入力仕様)。実肘も楕円内なら押し出す
             double[] e = pushOutOfTorso(elbowReal, sideSign);
+            elbowPos = e;
             du = vecNorm(e);
             double[] rest = vecSub(hEff, e);
             df = vecLen(rest) > 1.0e-9 ? vecNorm(rest) : du.clone();
@@ -879,6 +933,7 @@ public class ViveBridge extends JavaPlugin implements Listener {
             // 手が肩とほぼ同位置: 真下に伸ばした姿勢として処理する
             du = new double[]{0, -1, 0};
             df = new double[]{0, -1, 0};
+            elbowPos = new double[]{0, -ARM_UPPER_LENGTH, 0};
         } else {
             double d = vecLen(hEff);
             double[] hat = vecScale(hEff, 1.0 / d);
@@ -909,8 +964,28 @@ public class ViveBridge extends JavaPlugin implements Listener {
                 elbow = elbowPushed;
                 du = vecNorm(elbow);
             }
+            elbowPos = elbow;
             double[] rest = vecSub(hEff, elbow);
             // 前腕の向きは (押し出し後の) 実手位置基準 (届かない場合も手の方向を向く)
+            df = vecLen(rest) > 1.0e-9 ? vecNorm(rest) : du.clone();
+        }
+
+        // v0.6.2: 描画セグメント単位の干渉解消。v0.6.1 の点押し出しでは、
+        // 肘と手首の「点」が楕円の外にあっても、その間を結ぶ前腕セグメント
+        // (実際は太さのある箱) が胴体を横切ってめり込んだ (手を反対側の胸や
+        // 肩へ持っていく折り畳み姿勢)。そこで描画される体積そのもの —
+        // 前腕カプセル (肘→手首、半径は腕キューブの半幅) と手ボリューム
+        // (手首から前腕方向へ伸ばすカプセル) — を、パック実寸の胴体ボックス
+        // と突き合わせ、めり込みがモデル素の重なり (1px) を超える場合だけ、
+        // 最深点の脱出方向へ肘と手ターゲットを配分して押し出す (肘は上腕長
+        // の球面上に保ち、折り畳み角の変化として吸収させる)。干渉しない
+        // 姿勢では一切動かさない
+        double[][] segAdj = correctArmSegments(elbowPos, hEff, sideSign);
+        if (segAdj[2][0] > 0.5) {
+            elbowPos = segAdj[0];
+            hEff = segAdj[1];
+            du = vecNorm(elbowPos);
+            double[] rest = vecSub(hEff, elbowPos);
             df = vecLen(rest) > 1.0e-9 ? vecNorm(rest) : du.clone();
         }
 
@@ -939,25 +1014,44 @@ public class ViveBridge extends JavaPlugin implements Listener {
         double w = clamp((flexDeg - ELBOW_PLANE_BLEND_START_DEG)
                 / (ELBOW_PLANE_MIN_FLEX_DEG - ELBOW_PLANE_BLEND_START_DEG), 0.0, 1.0);
 
-        // --- フレーム (ツイスト) の決定 (v0.6.1) ---
+        // --- フレーム (ツイスト) の決定 (v0.6.1 の平行輸送 + v0.6.2 の解剖学アンカー) ---
+        // v0.6.2: 補正目標の符号を「現在のフレームに近い側」から「折り畳み側
+        // (= ポール側) で固定」へ変更した。v0.6.1 の方式は、平行輸送の蓄積
+        // (ホロノミー) や速い往復運動でフレームが一度反転側へ寄ると、目標
+        // 自体が反転側に付いてしまうため、反転したまま固定された (実地報告:
+        // 一度アイテムが反転すると戻らない)。目標を foldDir (df の du 垂直
+        // 成分 = 前腕が折れる側。IK ではポールベクトルが決める側、FBT では
+        // 実肘の側) から cross(foldDir, du) と一意に決めることで、フレームは
+        // 自己修正性を持つ: どんな逸脱の後でも、姿勢が戻ればスルーレート
+        // 上限の速度で解剖学フレームへ巻き戻る。foldDir が取れない (ほぼ
+        // 真っ直ぐ) 場合は -normal が等価なアンカーになる
+        double[] foldDir = perpComponent(df, du);
+        double[] anchorTarget = foldDir != null
+                ? vecNorm(vecCross(foldDir, du))
+                : (normal != null ? vecScale(normal, -1.0) : null);
         double[] x;
         if (state.frameX == null || state.prevDu == null) {
-            // 初期化: v0.6.0 と同じ swing + 法線寄せで作った行列の第1列を使う
-            double[] nInit = normal != null && flexDeg >= ELBOW_PLANE_MIN_FLEX_DEG
-                    ? normal : ELBOW_DEFAULT_NORMAL;
-            double[] rInit = armBoneRotation(du, nInit, w);
-            x = new double[]{rInit[0], rInit[3], rInit[6]};
+            if (anchorTarget != null) {
+                // 初期化から解剖学アンカーに置く (swing 由来の初期反転を防ぐ)
+                x = anchorTarget;
+            } else {
+                // 初期化: v0.6.0 と同じ swing + 法線寄せで作った行列の第1列を使う
+                double[] nInit = normal != null && flexDeg >= ELBOW_PLANE_MIN_FLEX_DEG
+                        ? normal : ELBOW_DEFAULT_NORMAL;
+                double[] rInit = armBoneRotation(du, nInit, w);
+                x = new double[]{rInit[0], rInit[3], rInit[6]};
+            }
         } else {
             // 平行輸送: 前フレームの X 軸を prevDu -> du の最小回転で運ぶ。
             // du が真上付近でも swing のような特異点は生じない
             x = transportFrameX(state.prevDu, du, state.frameX);
             double[] xo = perpComponent(x, du);
             x = xo != null ? xo : anyPerp(du);
-            // 肘平面の法線への寄せ: 目標は「現在の X 軸に近い側」の法線符号。
-            // 1 更新あたりの回転量に上限を設けるため、目標が反転しても
-            // 出力は跳ばず、上限速度で追随するだけになる
-            if (normal != null && w > 0.0) {
-                double[] target = vecDot(x, normal) >= 0 ? normal : vecScale(normal, -1.0);
+            // 肘平面の法線への寄せ: 目標は解剖学アンカー (符号は現在の
+            // フレームに依存しない)。1 更新あたりの回転量に上限を設ける
+            // ため、反転していても出力は跳ばず、上限速度で巻き戻る
+            if (anchorTarget != null && w > 0.0) {
+                double[] target = anchorTarget;
                 double delta = Math.atan2(
                         vecDot(vecCross(x, target), du),
                         clamp(vecDot(x, target), -1.0, 1.0));
@@ -1032,6 +1126,130 @@ public class ViveBridge extends JavaPlugin implements Listener {
                 cy + uy * TORSO_RADIUS_Y,
                 uz * TORSO_RADIUS_Z
         };
+    }
+
+    /**
+     * v0.6.2: 描画セグメントと胴体ボックスの干渉を解消する。
+     * elbow / hand は肩原点の体ローカル座標 (プラグイン推定系)。判定は
+     * 描画系 (腕ピボットの外側オフセットを加えた位置) で行う。
+     * 戻り値: {補正後の肘, 補正後の手ターゲット, {押し出し回数}}。
+     * 押し出し回数 0 の場合は入力と同値 (干渉なし = 一切触っていない)。
+     *
+     * 手順: 前腕カプセル (肘→手首) と手カプセル (手首→手首+前腕方向×
+     * 手の長さ) のうち、より深くめり込んでいる方を対象に、その最深点の
+     * 脱出方向 (ボックス最近面の外向き) へ、最深点のパラメータ t で
+     * 肘側 (1-t) と手側 t に配分して押し出す。肘は上腕長の球面へ再投影
+     * する (骨長を保ったまま折り畳み方だけが変わる)。手を肩や反対側の
+     * 胸へ折る姿勢では最深点がセグメント中ほどに来て、肘が体の表面側へ
+     * 回り込むことでセグメントが表面に沿うようになる。
+     */
+    private static double[][] correctArmSegments(double[] elbowIn, double[] handIn, double sideSign) {
+        double[] elbow = elbowIn.clone();
+        double[] hand = handIn.clone();
+        double[] off = {sideSign * RENDER_PIVOT_OUT, 0, 0};
+        double[] center = {-sideSign * TORSO_BOX_CENTER_IN, -TORSO_BOX_CENTER_DOWN, 0};
+        double elbowTravel = 0.0;
+        double handTravel = 0.0;
+        int pushes = 0;
+        for (int iter = 0; iter < SEGMENT_PUSH_MAX_ITERS; iter++) {
+            double[] e = vecAdd(elbow, off);
+            double[] w = vecAdd(hand, off);
+            double[] dfNow = vecSub(hand, elbow);
+            dfNow = vecLen(dfNow) > 1.0e-9 ? vecNorm(dfNow) : new double[]{0, -1, 0};
+            double[] hend = vecAdd(w, vecScale(dfNow, HAND_SEGMENT_LENGTH));
+            double[] fi = segmentBoxDeepest(e, w, center);
+            double[] hi = segmentBoxDeepest(w, hend, center);
+            double penF = ARM_SEGMENT_RADIUS - fi[0];
+            double penH = HAND_SEGMENT_RADIUS - hi[0];
+            if (penF <= TORSO_FLUSH_PENETRATION && penH <= TORSO_FLUSH_PENETRATION) {
+                break;
+            }
+            if (penF - TORSO_FLUSH_PENETRATION >= penH - TORSO_FLUSH_PENETRATION) {
+                // 前腕セグメントが対象: 最深点の t で肘/手へ配分する
+                double[] esc = {fi[1], fi[2], fi[3]};
+                double t = fi[4];
+                double eStep = SEGMENT_PUSH_STEP * (1.0 - t);
+                double hStep = SEGMENT_PUSH_STEP * t;
+                if (elbowTravel + eStep > SEGMENT_PUSH_MAX_TRAVEL
+                        || handTravel + hStep > SEGMENT_PUSH_MAX_TRAVEL) {
+                    break;
+                }
+                elbow = vecScale(vecNorm(vecAdd(elbow, vecScale(esc, eStep))), ARM_UPPER_LENGTH);
+                hand = vecAdd(hand, vecScale(esc, hStep));
+                elbowTravel += eStep;
+                handTravel += hStep;
+            } else {
+                // 手ボリュームが対象: 手ターゲットだけを脱出方向へ押す
+                double[] esc = {hi[1], hi[2], hi[3]};
+                if (handTravel + SEGMENT_PUSH_STEP > SEGMENT_PUSH_MAX_TRAVEL) {
+                    break;
+                }
+                hand = vecAdd(hand, vecScale(esc, SEGMENT_PUSH_STEP));
+                handTravel += SEGMENT_PUSH_STEP;
+            }
+            pushes++;
+        }
+        return new double[][]{elbow, hand, {pushes}};
+    }
+
+    /**
+     * 線分 a→b と胴体ボックスの最深点情報 {符号付き距離, 脱出方向 x/y/z,
+     * 最深点のパラメータ t} を返す。符号付き距離はボックス外で正、
+     * 内側では「最近面までの深さ」の負値。
+     */
+    private static double[] segmentBoxDeepest(double[] a, double[] b, double[] center) {
+        double[] best = null;
+        for (int i = 0; i < SEGMENT_SAMPLES; i++) {
+            double t = (double) i / (SEGMENT_SAMPLES - 1);
+            double[] p = vecAdd(vecScale(a, 1.0 - t), vecScale(b, t));
+            double[] info = pointBoxSdEsc(p, center);
+            if (best == null || info[0] < best[0]) {
+                best = new double[]{info[0], info[1], info[2], info[3], t};
+            }
+        }
+        return best;
+    }
+
+    /**
+     * 点 p と胴体ボックスの {符号付き距離, 脱出方向} を返す。外側では
+     * 最近点への方向、内側では最近面の外向き法線が脱出方向になる。
+     */
+    private static double[] pointBoxSdEsc(double[] p, double[] center) {
+        double[] half = {TORSO_BOX_HALF_X, TORSO_BOX_HALF_Y, TORSO_BOX_HALF_Z};
+        double[] rel = {p[0] - center[0], p[1] - center[1], p[2] - center[2]};
+        double[] d = {
+                Math.abs(rel[0]) - half[0],
+                Math.abs(rel[1]) - half[1],
+                Math.abs(rel[2]) - half[2]};
+        double ox = Math.max(d[0], 0.0);
+        double oy = Math.max(d[1], 0.0);
+        double oz = Math.max(d[2], 0.0);
+        double out2 = ox * ox + oy * oy + oz * oz;
+        if (out2 > 0.0) {
+            double out = Math.sqrt(out2);
+            double[] cp = {
+                    center[0] + clamp(rel[0], -half[0], half[0]),
+                    center[1] + clamp(rel[1], -half[1], half[1]),
+                    center[2] + clamp(rel[2], -half[2], half[2])};
+            double[] dir = vecSub(p, cp);
+            double l = vecLen(dir);
+            double[] esc = l > 1.0e-12 ? vecScale(dir, 1.0 / l) : new double[]{1, 0, 0};
+            return new double[]{out, esc[0], esc[1], esc[2]};
+        }
+        double[] depth = {
+                half[0] - Math.abs(rel[0]),
+                half[1] - Math.abs(rel[1]),
+                half[2] - Math.abs(rel[2])};
+        int ax = 0;
+        if (depth[1] < depth[ax]) {
+            ax = 1;
+        }
+        if (depth[2] < depth[ax]) {
+            ax = 2;
+        }
+        double[] esc = {0, 0, 0};
+        esc[ax] = rel[ax] >= 0 ? 1.0 : -1.0;
+        return new double[]{-depth[ax], esc[0], esc[1], esc[2]};
     }
 
     /**
