@@ -43,7 +43,7 @@ import java.util.Set;
 import java.util.UUID;
 
 /**
- * VivecraftBedrockBridge (v0.5.1)
+ * VivecraftBedrockBridge (v0.5.2)
  *
  * Vivecraft (Java VR) プレイヤーのポーズを Vivecraft Spigot Extension (VSE) の
  * メタデータ経由で読み取り、追従する防具立て（マネキン）に反映するプラグイン。
@@ -72,6 +72,9 @@ public class ViveBridge extends JavaPlugin implements Listener {
     private static final String VSE_PLUGIN_NAME = "Vivecraft-Spigot-Extension";
 
     private final Map<UUID, ArmorStand> mannequins = new HashMap<>();
+    // 非VR状態が連続した経過 tick 数 (オーナー UUID -> tick)。v0.5.2 の
+    // マネキン削除ヒステリシス用カウンタで、VR 復帰時にリセットされる
+    private final Map<UUID, Integer> vrAbsentTicks = new HashMap<>();
     private final Map<UUID, Float> bodyYawLag = new HashMap<>();
     private org.bukkit.scheduler.BukkitTask tickTask = null;
     private int tickCounter = 0;
@@ -147,6 +150,7 @@ public class ViveBridge extends JavaPlugin implements Listener {
             }
         }
         mannequins.clear();
+        vrAbsentTicks.clear();
         lastMirroredEquipment.clear();
         mannequinHeadItems.clear();
         geyserPoseActiveStands.clear();
@@ -163,6 +167,7 @@ public class ViveBridge extends JavaPlugin implements Listener {
     public void onQuit(PlayerQuitEvent event) {
         UUID ownerId = event.getPlayer().getUniqueId();
         bodyYawLag.remove(ownerId);
+        vrAbsentTicks.remove(ownerId);
         lastMirroredEquipment.remove(ownerId);
         mannequinHeadItems.remove(ownerId);
         ArmorStand stand = mannequins.remove(ownerId);
@@ -262,6 +267,17 @@ public class ViveBridge extends JavaPlugin implements Listener {
         tickCounter += Math.max(1, getConfig().getInt("update-interval-ticks", 2));
         boolean debugLog = getConfig().getBoolean("debug-pose-log", false);
         boolean demoMode = getConfig().getBoolean("demo-mode", false);
+        // 非VR時のマネキン削除 (v0.5.2): ヘッドセットを外すと Vivecraft が
+        // デスクトップモードへ落ち、head.pos メタデータが消える (= 非VR判定)。
+        // ただし近接センサーのチャタリング等で短時間だけ消えることもあるため、
+        // mannequin-hide-when-not-vr が true の間は即時削除せず、
+        // mannequin-hide-delay-ticks (デフォルト 60 tick = 3秒) の間、連続して
+        // 非VRが続いた場合にだけ削除する (ヒステリシス)。
+        // false の場合は v0.5.1 までと同じく非VRになった瞬間に即時削除する。
+        // デモモード中は従来どおり対象外 (マネキンは残る)。
+        boolean hideWhenNotVr = getConfig().getBoolean("mannequin-hide-when-not-vr", true);
+        int hideDelayTicks = Math.max(0, getConfig().getInt("mannequin-hide-delay-ticks", 60));
+        int elapsedTicks = Math.max(1, getConfig().getInt("update-interval-ticks", 2));
         // 対象でなくなったプレイヤーのマネキンを片付ける (VR解除時など。しるふぁレビュー指摘, v0.1.1)
         boolean removedAny = mannequins.entrySet().removeIf(entry -> {
             Player owner = Bukkit.getPlayer(entry.getKey());
@@ -269,8 +285,16 @@ public class ViveBridge extends JavaPlugin implements Listener {
                 return false; // 退出時は onQuit で処理
             }
             if (isVrPlayer(owner) || demoMode) {
+                vrAbsentTicks.remove(entry.getKey());
                 return false;
             }
+            if (hideWhenNotVr) {
+                int absent = vrAbsentTicks.merge(entry.getKey(), elapsedTicks, Integer::sum);
+                if (absent < hideDelayTicks) {
+                    return false; // 猶予期間内は残す (ポーズ更新は止まり、その場で静止する)
+                }
+            }
+            vrAbsentTicks.remove(entry.getKey());
             restoreVisibility(owner);
             bodyYawLag.remove(entry.getKey());
             lastMirroredEquipment.remove(entry.getKey());
@@ -282,7 +306,8 @@ public class ViveBridge extends JavaPlugin implements Listener {
             if (stand != null && !stand.isDead()) {
                 stand.remove();
             }
-            getLogger().info(owner.getName() + " のマネキンを削除しました (対象外になったため)。");
+            getLogger().info(owner.getName() + " のマネキンを削除しました ("
+                    + (hideWhenNotVr ? "非VR状態が " + hideDelayTicks + " tick 続いたため" : "対象外になったため") + ")。");
             return true;
         });
         boolean spawnedAny = false;
@@ -295,6 +320,11 @@ public class ViveBridge extends JavaPlugin implements Listener {
             if (stand == null || stand.isDead()) {
                 stand = spawnMannequin(player);
                 mannequins.put(player.getUniqueId(), stand);
+                // (再)生成時は装備ミラーのスナップショットを破棄し、この tick の
+                // ミラーリングで全装備を強制適用する (v0.5.2)。スナップショットが
+                // 残っていると「変化なし」と判定され、新しいマネキンが無装備の
+                // ままになる事故が起きるため
+                lastMirroredEquipment.remove(player.getUniqueId());
                 spawnedAny = true;
             }
             if (vr) {
@@ -900,7 +930,9 @@ public class ViveBridge extends JavaPlugin implements Listener {
                 sender.sendMessage("[ViveBridge] VRプレイヤー " + vrCount + " 人 / マネキン " + mannequins.size() + " 体"
                     + " / デモモード: " + (getConfig().getBoolean("demo-mode", false) ? "ON" : "OFF")
                     + " / Java向けマネキン表示: " + (getConfig().getBoolean("show-mannequin-to-java", false) ? "ON" : "OFF")
-                    + " / ヘッドフォールバック: " + (getConfig().getBoolean("mannequin-player-head-fallback", false) ? "ON" : "OFF"));
+                    + " / ヘッドフォールバック: " + (getConfig().getBoolean("mannequin-player-head-fallback", false) ? "ON" : "OFF")
+                    + " / 非VR時マネキン非表示: " + (getConfig().getBoolean("mannequin-hide-when-not-vr", true)
+                        ? "ON (" + Math.max(0, getConfig().getInt("mannequin-hide-delay-ticks", 60)) + " tick)" : "OFF"));
                 return true;
         }
     }

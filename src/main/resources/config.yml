@@ -24,5 +24,17 @@ debug-pose-log: false
 # true にすると v0.5.0 までの挙動 (Java 側マネキンでの見た目近似) に戻る。
 mannequin-player-head-fallback: false
 
+# VR でなくなったとき (ヘッドセットを外すと Vivecraft がデスクトップモードへ
+# 落ち、VR 判定が外れる) にマネキンを消すか (v0.5.2)。
+# デフォルト true: 下の遅延を置いてから消す。false にすると v0.5.1 までと
+# 同じく、非VRになった瞬間に即座に消す。
+mannequin-hide-when-not-vr: true
+
+# 非VR状態が何 tick 続いたらマネキンを消すか (v0.5.2)。デフォルト 60 tick = 3秒。
+# ヘッドセットの近接センサーのチャタリング等で一瞬だけ VR 判定が外れても
+# 消えたり出たりを繰り返さないための猶予 (ヒステリシス)。0 で即時削除。
+# 猶予の間、マネキンはポーズ更新が止まってその場で静止する。
+mannequin-hide-delay-ticks: 60
+
 # マネキンの名前タグの末尾につける文字。
 mannequin-name-suffix: " (VR)"
