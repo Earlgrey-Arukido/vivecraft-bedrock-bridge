@@ -62,10 +62,9 @@ Put the output `build/libs/VivecraftBedrockBridge.jar` into your server's `plugi
 
 A public test server for this plugin is running (expect restarts and changes without notice).
 
-- Address: `vivecraft-view-for-bedrock.go.tryaltare.ai`
-- Java Edition: join with the address only (Paper / Minecraft 26.3)
-- Bedrock Edition: address + port `25073` (via Geyser + Floodgate, no Java account needed)
-- The server is located in Stockholm, so ping from Japan is on the higher side
+- Java Edition: `mcgraw-pcos.tun.ply.gg` (join with the address only. Paper / Minecraft 26.3)
+- Bedrock Edition: `reliablebiscuit.wdn.gg`, port `19132` (via Geyser + Floodgate, no Java account needed)
+- The server runs on a home PC (alternapc) in Japan
 
 ## Authors
 

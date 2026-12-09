@@ -77,12 +77,10 @@
 
 ## 検証サーバー
 
-本プラグインの検証用サーバーが稼働中です（検証中のため、予告なく再起動・仕様変更があります）。
+本プラグインの検証用サーバーが稼働中です（検証中のため、予告なく再起動・仕様変更があります）。サーバーは alternapc（日本国内のPC）で稼働しています。
 
-- アドレス: `vivecraft-view-for-bedrock.go.tryaltare.ai`
-- Java版: アドレスのみで参加できます (Paper / Minecraft 26.3)
-- 統合版: アドレス + ポート `25073` (Geyser + Floodgate 対応、Javaアカウントなしでも参加可)
-- リージョンはストックホルムのため、日本からは ping が高めです
+- Java版: `mcgraw-pcos.tun.ply.gg` （アドレスのみで参加できます。Paper / Minecraft 26.3）
+- 統合版: `reliablebiscuit.wdn.gg` （ポート 19132、Geyser + Floodgate 対応、Javaアカウントなしでも参加可）
 
 ## 作者
 

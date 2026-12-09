@@ -24,7 +24,7 @@
 - ホスティング: Altare 無料枠（メモリ4 GiB / CPU 125% / ディスク40 GiB）、リージョンはストックホルム（東京が満員だったため。日本からはping高め）
 - サーバーソフト: Paper 26.3-259（Minecraft 26.3）
 - 導入済みプラグイン: Vivecraft Spigot Extension (VSE) 1.3.17-0 / Geyser 2.12.1-b1307（ベータビルド）/ Floodgate 2.2.5-SNAPSHOT / GeyserUpdater（GeyserとFloodgateを12時間ごとに自動更新）
-- 接続先: vivecraft-view-for-bedrock.go.tryaltare.ai（Java版はアドレスのみ。統合版は同じアドレス＋ポート25073、Javaアカウントなしで参加可）
+- 接続先: Java版 `mcgraw-pcos.tun.ply.gg`（アドレスのみ）、統合版 `reliablebiscuit.wdn.gg` ポート19132（Javaアカウントなしで参加可）
 - 本プラグインのjarはビルド済みだが、サーバーへの導入はこれから（後述の通り実地テストが新PC待ちのため）
 
 ## 3. リポジトリ構成
@@ -100,10 +100,9 @@ vivecraft-bedrock-bridge/
 
 本プラグインの検証用サーバーが稼働中です（検証中のため、予告なく再起動・仕様変更があります）。
 
-- アドレス: `vivecraft-view-for-bedrock.go.tryaltare.ai`
-- Java版: アドレスのみで参加できます (Paper / Minecraft 26.3)
-- 統合版: アドレス + ポート `25073` (Geyser + Floodgate 対応、Javaアカウントなしでも参加可)
-- リージョンはストックホルムのため、日本からは ping が高めです
+- Java版: `mcgraw-pcos.tun.ply.gg` （アドレスのみで参加できます。Paper / Minecraft 26.3）
+- 統合版: `reliablebiscuit.wdn.gg` （ポート 19132、Geyser + Floodgate 対応、Javaアカウントなしでも参加可）
+- サーバーは alternapc（日本国内のPC）で稼働しています
 
 ## 作者
 
